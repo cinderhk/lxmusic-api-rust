@@ -1,0 +1,133 @@
+.landing {
+  --sky: #f5f8ff;
+  --glow: #ddebff;
+  --haze: #e5e2ff;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  background:
+    radial-gradient(ellipse at 16% 85%, var(--glow), transparent 55%),
+    radial-gradient(ellipse at 97% 0, var(--haze), transparent 50%), var(--sky);
+}
+[data-theme='dark'] .landing {
+  --sky: #111b31;
+  --glow: #1e396c;
+  --haze: #282850;
+}
+.landing > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 24px 4vw;
+}
+.landing .icon-button {
+  border-radius: 50%;
+}
+.landing > header button {
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  width: 40px;
+  height: 40px;
+}
+.sign-in {
+  display: grid;
+  grid-template-columns: minmax(0, 1.42fr) minmax(360px, 1fr);
+  align-items: center;
+  column-gap: 5%;
+  margin: auto;
+  width: min(1080px, 90%);
+  padding: 24px 0 max(8vh, 64px);
+}
+.illustration img {
+  width: 100%;
+  display: block;
+}
+#login {
+  background: var(--surface);
+  box-shadow:
+    0 26px 70px #1c387413,
+    0 4px 15px #29418a08;
+  min-width: 0;
+  padding: clamp(28px, 3vw, 40px);
+  border-radius: 20px;
+  border: 1px solid var(--line);
+}
+#login h1 {
+  font-size: 1.625rem;
+  letter-spacing: 0.2px;
+}
+#login .muted {
+  margin: 8px 0 28px;
+}
+#login label {
+  display: block;
+  font-weight: 500;
+  color: var(--ink);
+  margin-bottom: 8px;
+}
+#login .input {
+  height: 48px;
+  padding: 0 14px;
+  gap: 10px;
+  border-radius: 10px;
+}
+#enter {
+  width: 100%;
+  margin-top: 24px;
+  height: 48px;
+  font-size: var(--text-lg);
+  gap: 10px;
+  border-radius: 10px;
+}
+#enter:enabled {
+  box-shadow: 0 5px 14px #385fee2a;
+}
+.form-error {
+  display: flex;
+  gap: 8px;
+  font-size: var(--text-sm);
+  margin-top: 12px;
+}
+.form-error svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  margin-top: 2px;
+}
+#wait {
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 800px) {
+  .landing > header {
+    padding: 16px 20px;
+  }
+  .sign-in {
+    display: flex;
+    flex-direction: column;
+    width: min(420px, 91%);
+    gap: 16px;
+    padding: 0 0 32px;
+  }
+  .illustration {
+    width: min(240px, 26vh);
+  }
+  #login {
+    width: 100%;
+    padding: 28px 24px;
+    border-radius: 16px;
+  }
+  #login h1 {
+    font-size: 1.5rem;
+  }
+  #login .muted {
+    margin-bottom: 24px;
+  }
+  #login input {
+    font-size: 1rem;
+  }
+}
+@media (max-width: 800px) and (max-height: 660px) {
+  .illustration {
+    display: none;
+  }
+}

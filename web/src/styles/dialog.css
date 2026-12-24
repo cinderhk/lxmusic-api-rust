@@ -1,0 +1,131 @@
+dialog {
+  width: min(440px, 100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  max-width: none;
+  overscroll-behavior: contain;
+  padding: 0;
+  border: none;
+  border-radius: 16px;
+  box-shadow: var(--floating);
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+dialog::backdrop {
+  background: #0c163772;
+  backdrop-filter: blur(3px);
+}
+.modal-head,
+dialog footer {
+  display: flex;
+  align-items: center;
+  padding: 14px var(--panel-pad);
+  gap: 8px;
+}
+.modal-head {
+  justify-content: space-between;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.modal-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.modal-head .icon-button {
+  margin-right: -8px;
+}
+.modal-head .source-icon {
+  width: 28px;
+  height: 28px;
+}
+dialog footer {
+  justify-content: flex-end;
+  border-top: 1px solid var(--line);
+}
+dialog footer button {
+  flex: 0 1 8rem;
+  min-width: 0;
+  padding-inline: 0;
+}
+.modal-copy {
+  padding: var(--panel-pad);
+  line-height: 1.75;
+}
+.modal-copy p + p,
+dialog .tip p {
+  margin-top: 8px;
+}
+dialog .tip {
+  margin: 0 var(--panel-pad) var(--panel-pad);
+  background: var(--soft);
+  padding: 12px 14px;
+  border-radius: 9px;
+}
+.sim-form > label,
+.sim-form .input {
+  margin: 0 var(--panel-pad);
+  display: flex;
+  gap: 8px;
+}
+.sim-form label {
+  padding: 16px 0 8px;
+}
+.sim-form .input {
+  height: 44px;
+}
+.consent {
+  align-items: flex-start;
+  font-size: var(--text-sm);
+}
+.consent input {
+  margin: 4px 0 0;
+  accent-color: var(--blue);
+  flex-shrink: 0;
+}
+.scan {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 220px;
+  padding: var(--panel-pad);
+  gap: 8px;
+}
+.scan p {
+  color: var(--muted);
+}
+.scan-hint {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.scan-hint svg {
+  color: var(--primary);
+}
+.qr {
+  padding: 12px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin: 8px 0;
+}
+.qr img {
+  display: block;
+  width: min(200px, 60vw);
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+.large-icon {
+  width: 40px;
+  height: 40px;
+  margin-bottom: 8px;
+}
+.scan h3 + p {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+}
+.scan .spin {
+  color: var(--primary);
+}

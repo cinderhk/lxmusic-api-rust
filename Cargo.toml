@@ -1,0 +1,47 @@
+[package]
+name = "lxmusic-api-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Standalone Rust music source API for LX Music and lxserver"
+license = "MIT"
+
+[dependencies]
+aes = "0.8"
+axum = "0.8"
+base64 = "0.22"
+encoding_rs = "0.8"
+flate2 = "1"
+getrandom = "0.2"
+hex = "0.4"
+include_dir = "0.7.4"
+kugou_sdk = "=0.2.9"
+netease-qq-music-api = "=0.1.0"
+md-5 = "0.10"
+moka = { version = "0.12", features = ["future"] }
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry-http = { version = "0.31", default-features = false }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace"] }
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+regex = "1"
+ring = "0.17"
+rsa = "0.9"
+ryu-js = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "gzip", "brotli", "deflate", "cookies"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_urlencoded = "0.7"
+sha1 = "0.10"
+time = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-appender = { version = "0.2", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "smallvec", "tracing-log"] }
+uuid = { version = "1", features = ["v7"] }
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,29 @@
+# Managed by {name}
+[Unit]
+Description={name}
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User={uid}
+WorkingDirectory={directory}
+ExecStart="{executable}"
+Environment=LX_SYSTEMD=1
+Restart=on-failure
+RestartSec=2s
+# A confirmed web restart exits cleanly with a dedicated status.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+TimeoutStopSec=30s
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths="{directory}"
+
+[Install]
+WantedBy=multi-user.target

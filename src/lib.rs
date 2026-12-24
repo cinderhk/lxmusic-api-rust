@@ -1,0 +1,22 @@
+mod accounts;
+pub mod app;
+pub mod cenc;
+pub mod config;
+pub mod crypto;
+pub mod database;
+pub mod error;
+pub mod kuwo_secret;
+pub mod kwm;
+mod kwm_tables;
+pub mod logging;
+mod login;
+pub mod lyrics;
+mod management;
+pub mod media;
+pub mod model;
+pub mod providers;
+mod qrc_des;
+pub mod request_context;
+mod signature;
+
+const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
