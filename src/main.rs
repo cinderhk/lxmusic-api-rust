@@ -33,10 +33,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
         (Some("-h" | "--help"), None) => {
-            println!("{name} [--init | -h | --help]");
+            println!("{name} [--init | -v | --version | -h | --help]");
             println!("Run without arguments to enable and start the systemd service on Linux.");
-            println!("  --init      Initialize data.db and exit.");
-            println!("  -h, --help  Show this help and exit.");
+            println!("  --init         Initialize data.db and exit.");
+            println!("  -v, --version  Show the version and exit.");
+            println!("  -h, --help     Show this help and exit.");
+            Ok(false)
+        }
+        (Some("-v" | "--version"), None) => {
+            println!("{name} {}", env!("CARGO_PKG_VERSION"));
             Ok(false)
         }
         (Some("--init"), None) => {
