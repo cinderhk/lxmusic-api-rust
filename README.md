@@ -56,3 +56,5 @@ sudo journalctl -u lxmusic-api-rust -o cat -g 'Initial admin key'
 sudo systemctl restart lxmusic-api-rust
 sudo journalctl -u lxmusic-api-rust -f -o cat
 ```
+<img width="3840" height="1934" alt="image" src="https://github.com/user-attachments/assets/2ea7821b-90c5-4841-a138-2d283f9b561a" />
+
