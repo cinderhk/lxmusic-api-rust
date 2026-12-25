@@ -29,8 +29,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
-    let name = env!("CARGO_PKG_NAME");
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args();
+    let executable = args.next().unwrap_or_default();
+    let name = std::path::Path::new(&executable)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(env!("CARGO_PKG_NAME"));
     match (args.next().as_deref(), args.next()) {
         (Some("-h" | "--help"), None) => {
             println!("{name} [--init | -v | --version | -h | --help]");
@@ -41,7 +45,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             Ok(false)
         }
         (Some("-v" | "--version"), None) => {
-            println!("{name} {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             Ok(false)
         }
         (Some("--init"), None) => {
@@ -73,7 +77,7 @@ async fn serve() -> Result<bool, Box<dyn std::error::Error>> {
         config.accounts.admin_key.is_empty() && std::env::var_os("LX_ADMIN_KEY").is_none();
     if first_login {
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes).map_err(|_| "Failed to generate admin key")?;
+        getrandom::getrandom(&mut bytes).map_err(|error| error.to_string())?;
         config.accounts.admin_key = hex::encode(bytes);
     }
     let level = config.server.log_level.parse::<LevelFilter>()?;
@@ -95,8 +99,7 @@ async fn serve() -> Result<bool, Box<dyn std::error::Error>> {
         .init();
     tracing::info!(database = "data.db", log_level = %config.server.log_level,
         log_queue_capacity = config.server.log_queue_capacity, timeout_secs = config.server.timeout_secs, "Configuration loaded");
-    let state = AppState::new(config, database.clone())
-        .map_err(|error| format!("Service initialization failed: {error}"))?;
+    let state = AppState::new(config, database.clone())?;
     let enabled: Vec<_> = Source::ALL
         .into_iter()
         .filter(|source| state.providers.enabled(*source))
@@ -107,12 +110,8 @@ async fn serve() -> Result<bool, Box<dyn std::error::Error>> {
         cache_entries = state.config.cache.max_entries, media_max_file_bytes = state.config.media.max_file_bytes,
         "Service settings");
     let listen = state.config.server.listen;
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|error| format!("Failed to bind listener {listen}: {error}"))?;
-    let state = state
-        .start_account_tasks()
-        .map_err(|err| logging::error_reason(&err).into_owned())?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let state = state.start_account_tasks()?;
     let address = listener.local_addr()?;
     if first_login {
         // Only publish a key after binding, restoring accounts and winning the database write.

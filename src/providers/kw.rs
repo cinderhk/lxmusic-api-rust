@@ -19,7 +19,7 @@ impl Providers {
             .pick(Source::Kw, &self.config.kw.source_list)
             .map_or("", String::as_str);
         tracing::debug!(mode = %self.config.kw.request_mode, song_id = id,
-            bitrate, source = %source, "Kuwo URL parameters");
+            bitrate, has_source = !source.is_empty(), "Kuwo URL parameters");
         let request = self.request(Method::GET, "https://mobi.kuwo.cn/mobi.s")?;
         let request = if self.config.kw.request_mode == "signed" {
             request.query(&[
@@ -55,7 +55,7 @@ impl Providers {
         );
         let body = self.json(request).await?;
         if body.get("code").is_some_and(|v| v != 200 && v != "200") {
-            return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &body));
+            return Err(body.error(StatusCode::BAD_GATEWAY));
         }
         let data = body.get("data").filter(|v| v.is_object()).unwrap_or(&body);
         let actual = match data["bitrate"]
@@ -67,7 +67,7 @@ impl Providers {
             Some(2000) => Quality::Flac,
             Some(4000) => Quality::Hires,
             _ => {
-                return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &body));
+                return Err(body.error(StatusCode::BAD_GATEWAY));
             }
         };
         check_quality(actual, quality, &body)?;
@@ -78,7 +78,7 @@ impl Providers {
             .unwrap_or("")
             .replace('$', "=");
         if data["isTrial"] == true || data["is_preview"] == true {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &body));
+            return Err(body.error(StatusCode::NOT_FOUND));
         }
         let path = reqwest::Url::parse(&url)
             .map(|u| u.path().to_ascii_lowercase())
@@ -100,14 +100,14 @@ impl Providers {
             .into_iter()
             .flatten()
             .find(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::platform(StatusCode::BAD_GATEWAY, &body))?;
+            .ok_or_else(|| body.error(StatusCode::BAD_GATEWAY))?;
             url = self
                 .media
                 .register_kuwo(&url, ekey, format)
                 .await
-                .map_err(|error| error.with_upstream(&body))?;
+                .map_err(|error| body.private_error(error))?;
         }
-        MusicUrl::new(url, actual).map_err(|error| error.with_upstream(&body))
+        MusicUrl::new(url, actual).map_err(|error| body.private_error(error))
     }
 
     pub(super) async fn kw_info(&self, id: &str) -> Result<SongInfo> {
@@ -128,7 +128,7 @@ impl Providers {
             .await?;
         let item = first(&body, "/songs/0")?;
         let pic = self
-            .text(
+            .bytes(
                 self.request(Method::GET, "https://artistpicserver.kuwo.cn/pic.web")?
                     .query(&[
                         ("corp", "kuwo"),
@@ -139,8 +139,21 @@ impl Providers {
                     ]),
             )
             .await
+            .and_then(|response| {
+                let status = response.status;
+                let link = response.into_text()?;
+                if link.starts_with("http") {
+                    Ok(Some(link))
+                } else {
+                    crate::logging::UpstreamLog::http(status)
+                        .with_response(link.as_bytes())
+                        .warn("kw", "cover");
+                    Ok(None)
+                }
+            })
+            .inspect_err(|err: &ApiError| err.detail().warn("kw", "cover"))
             .ok()
-            .filter(|s| s.starts_with("http"));
+            .flatten();
         Ok(SongInfo {
             song_id: item["id"].clone(),
             song_name: string(&item["name"]),
@@ -166,16 +179,23 @@ impl Providers {
             "https://newlyric.kuwo.cn/newlyric.lrc?{}",
             STANDARD.encode(encrypted)
         );
-        let data = self.bytes(self.request(Method::GET, &target)?).await?;
+        let response = self.bytes(self.request(Method::GET, &target)?).await?;
+        let data = response.bytes;
+        let failure =
+            |status| ApiError::platform_body(status, &data).with_http_status(response.status);
         if !data.starts_with(b"tp=content") {
-            return Err(ApiError::platform_body(StatusCode::NOT_FOUND, &data));
+            return Err(failure(StatusCode::NOT_FOUND));
         }
         let split = data
             .windows(4)
             .position(|b| b == b"\r\n\r\n")
-            .ok_or_else(|| ApiError::platform_body(StatusCode::BAD_GATEWAY, &data))?;
-        let plain = lyrics::inflate(&data[split + 4..])
-            .map_err(|error| ApiError::platform_body(error.status, &data))?;
+            .ok_or_else(|| failure(StatusCode::BAD_GATEWAY))?;
+        let plain = lyrics::inflate(&data[split + 4..]).map_err(|error| {
+            let err = failure(StatusCode::BAD_GATEWAY);
+            let mut detail = err.detail();
+            detail.error = error.detail().error;
+            err.with_log(detail)
+        })?;
         let text = STANDARD
             .decode(
                 plain
@@ -184,7 +204,7 @@ impl Providers {
                     .filter(|b| !b.is_ascii_whitespace())
                     .collect::<Vec<_>>(),
             )
-            .map_err(|_| ApiError::platform_body(StatusCode::BAD_GATEWAY, &data))?;
+            .map_err(|err| failure(StatusCode::BAD_GATEWAY).caused_by(&err))?;
         let text: Vec<u8> = text
             .into_iter()
             .enumerate()

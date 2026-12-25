@@ -1,6 +1,6 @@
 use super::{Providers, UpstreamJson};
 use crate::{
-    error::{ApiError, Result},
+    error::Result,
     model::{Lyric, MusicUrl, Quality, SongInfo, singers, string},
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -72,22 +72,22 @@ impl Providers {
             ]))
             .await?;
         if b["code"] != "000000" && b["returnCode"] != "000000" {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         let d = b.get("data").unwrap_or(&b);
         let actual = d["toneFlag"].as_str().unwrap_or(flag);
         if actual != flag {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         if d["isTrial"].as_bool() == Some(true) || d["isPreview"].as_bool() == Some(true) {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         let url = d["url"]
             .as_str()
             .or_else(|| d["playUrl"].as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &b))?;
-        MusicUrl::new(url, quality).map_err(|error| error.with_upstream(&b))
+            .ok_or_else(|| b.error(StatusCode::NOT_FOUND))?;
+        MusicUrl::new(url, quality).map_err(|error| b.private_error(error))
     }
     pub(super) async fn mg_info(&self, id: &str) -> Result<SongInfo> {
         let i = self.mg_resource(id).await?;
@@ -107,15 +107,15 @@ impl Providers {
         let info = self.mg_resource(id).await?;
         let url = info["lrcUrl"]
             .as_str()
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &info))?;
+            .ok_or_else(|| info.error(StatusCode::NOT_FOUND))?;
         // 只读取平台下发的咪咕歌词 URL，客户端不能指定任意目标。
         let u = reqwest::Url::parse(url)
-            .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, &info))?;
+            .map_err(|err| info.error(StatusCode::BAD_GATEWAY).caused_by(&err))?;
         if !u
             .host_str()
             .is_some_and(|h| h.ends_with(".migu.cn") || h == "migu.cn")
         {
-            return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &info));
+            return Err(info.error(StatusCode::BAD_GATEWAY));
         }
         Ok(Lyric {
             lyric: self.text(self.request(Method::GET, url)?).await?,

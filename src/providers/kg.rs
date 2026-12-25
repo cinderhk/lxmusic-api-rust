@@ -1,7 +1,7 @@
 use super::{Providers, epoch, first};
 use crate::{
     crypto::{kugou_sign, md5_hex},
-    error::{ApiError, Result},
+    error::Result,
     lyrics,
     model::{Lyric, MusicUrl, Quality, SongInfo, duration, string},
 };
@@ -114,11 +114,11 @@ impl Providers {
             .and_then(|v| v.first())
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &b))?;
+            .ok_or_else(|| b.error(StatusCode::NOT_FOUND))?;
         if b["is_free_part"].as_bool() == Some(true) || b["is_free_part"] == 1 {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
-        MusicUrl::new(url, quality).map_err(|error| error.with_upstream(&b))
+        MusicUrl::new(url, quality).map_err(|error| b.private_error(error))
     }
 
     pub(super) async fn kg_lyric(&self, id: &str) -> Result<Lyric> {
@@ -157,12 +157,12 @@ impl Providers {
         let content = b["content"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::platform(StatusCode::BAD_GATEWAY, &b))?;
+            .ok_or_else(|| b.error(StatusCode::BAD_GATEWAY))?;
         let mut data = STANDARD
             .decode(content)
-            .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, &b))?;
+            .map_err(|err| b.error(StatusCode::BAD_GATEWAY).caused_by(&err))?;
         if !data.starts_with(b"krc1") {
-            return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &b));
+            return Err(b.error(StatusCode::BAD_GATEWAY));
         }
         let key = [
             64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
@@ -170,10 +170,9 @@ impl Providers {
         for (i, byte) in data[4..].iter_mut().enumerate() {
             *byte ^= key[i % key.len()];
         }
-        let text = String::from_utf8(
-            lyrics::inflate(&data[4..]).map_err(|error| error.with_upstream(&b))?,
-        )
-        .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, &b))?;
+        let text =
+            String::from_utf8(lyrics::inflate(&data[4..]).map_err(|error| b.private_error(error))?)
+                .map_err(|err| b.error(StatusCode::BAD_GATEWAY).caused_by(&err))?;
         Ok(lyrics::krc(&text))
     }
 }

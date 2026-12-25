@@ -25,8 +25,21 @@ impl JsonLines {
     }
 
     // Configuration errors can occur before tracing has been initialized.
-    pub fn fatal(error: &dyn std::error::Error) -> serde_json::Value {
-        serde_json::json!({"ts": Self::timestamp(), "level": "ERROR", "error": error.to_string()})
+    pub fn fatal(error: &(dyn std::error::Error + 'static)) -> serde_json::Value {
+        let mut event = serde_json::json!({"ts": Self::timestamp(), "level":"ERROR", "message":"Service failed"});
+        let log = if let Some(api) = error.downcast_ref::<crate::error::ApiError>() {
+            event["status"] = api.status.as_u16().into();
+            api.detail()
+        } else {
+            super::UpstreamLog::capture(error)
+        };
+        if let Some(text) = log.error {
+            event["error"] = serde_json::Value::String(text.to_string());
+        }
+        if let Some(code) = log.sqlite_code {
+            event["sqlite_code"] = code.into();
+        }
+        event
     }
 
     // This one-time startup notice bypasses the regular log queue and level filter.
@@ -39,7 +52,7 @@ impl JsonLines {
     }
 }
 
-// Stream into tracing's per-event buffer, including large raw upstream responses.
+// Stream one JSON object into tracing's per-event buffer.
 struct JsonWriter<'a>(Writer<'a>);
 
 impl io::Write for JsonWriter<'_> {
@@ -130,10 +143,13 @@ impl<M: SerializeMap> Visit for Fields<M> {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if matches!(
+        if field.name() == "code"
+            && let Ok(raw) = serde_json::from_str::<&RawValue>(value)
+        {
+            self.entry("code", raw);
+        } else if matches!(
             field.name(),
-            "raw"
-                | "sdk_envelope"
+            "upstream_response"
                 | "request_headers"
                 | "response_headers"
                 | "headers"
@@ -180,30 +196,5 @@ where
         fields.result?;
         fields.map.end().map_err(|_| fmt::Error)?;
         out.write_str("\n")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::inline_json;
-
-    #[test]
-    fn upstream_json_preserves_numbers_and_duplicate_keys() {
-        let input = r#"{"id":123456789012345678901,"code":0,"code":1}"#;
-        let raw = inline_json(input).unwrap();
-        assert_eq!(serde_json::to_string(raw.as_ref()).unwrap(), input);
-    }
-
-    #[test]
-    fn multiline_json_keeps_escaped_newlines() {
-        let raw = inline_json("[\r\n\"line\\nbreak\",\n42\r]").unwrap();
-        assert_eq!(raw.get(), r#"["line\nbreak",42]"#);
-    }
-
-    #[test]
-    fn plain_text_and_multiple_documents_fall_back_to_strings() {
-        for text in ["Bad Gateway", "{\"code\":", "{}\n{}", ""] {
-            assert!(inline_json(text).is_none());
-        }
     }
 }

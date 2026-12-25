@@ -46,7 +46,7 @@ impl Providers {
             .iter()
             .any(|key| b.get(key).is_some_and(|v| v != 0 && v != "0"))
         {
-            return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &b));
+            return Err(b.error(StatusCode::BAD_GATEWAY));
         }
         Ok(b)
     }
@@ -59,24 +59,24 @@ impl Providers {
         let player = b
             .get("track_player")
             .or_else(|| b.pointer("/data/track_player"))
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &b))?;
+            .ok_or_else(|| b.error(StatusCode::NOT_FOUND))?;
         let info;
         let (model, model_response) = match &player["video_model"] {
             Value::String(s) => {
                 let model = serde_json::from_str::<Value>(s)
-                    .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, &b))?;
+                    .map_err(|err| b.error(StatusCode::BAD_GATEWAY).caused_by(&err))?;
                 (Cow::Owned(model), &b)
             }
             model @ Value::Object(_) => (Cow::Borrowed(model), &b),
             _ => {
                 let url = player["url_player_info"]
                     .as_str()
-                    .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &b))?;
+                    .ok_or_else(|| b.error(StatusCode::NOT_FOUND))?;
                 let parsed = reqwest::Url::parse(url)
-                    .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, &b))?;
+                    .map_err(|err| b.error(StatusCode::BAD_GATEWAY).caused_by(&err))?;
                 let host = parsed.host_str().unwrap_or("");
                 if parsed.scheme() != "https" || !host_allowed(host) {
-                    return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &b));
+                    return Err(b.error(StatusCode::BAD_GATEWAY));
                 }
                 info = self.json(self.request(Method::GET, url)?).await?;
                 let i = first(&info, "/Result/Data/PlayInfoList/0")?;
@@ -96,7 +96,7 @@ impl Providers {
                     .as_object()
                     .and_then(|a| a.values().next())
             })
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, model_response))?;
+            .ok_or_else(|| model_response.error(StatusCode::NOT_FOUND))?;
         let track = b
             .get("track")
             .or_else(|| b.pointer("/seo_track/track"))
@@ -110,21 +110,25 @@ impl Providers {
             || track.is_some_and(|t| t["label_info"]["only_vip_playable"] == true)
                 && self.config.qishui.cookie.is_empty();
         if is_trial {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         let raw = item["main_url"]
             .as_str()
             .or_else(|| item["backup_url"].as_str())
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, model_response))?;
+            .ok_or_else(|| model_response.error(StatusCode::NOT_FOUND))?;
         let mut url = if raw.starts_with("https://") || raw.starts_with("http://") {
             raw.to_owned()
         } else {
-            String::from_utf8(
-                STANDARD
-                    .decode(raw)
-                    .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, model_response))?,
-            )
-            .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, model_response))?
+            String::from_utf8(STANDARD.decode(raw).map_err(|err| {
+                model_response
+                    .error(StatusCode::BAD_GATEWAY)
+                    .caused_by(&err)
+            })?)
+            .map_err(|err| {
+                model_response
+                    .error(StatusCode::BAD_GATEWAY)
+                    .caused_by(&err)
+            })?
         };
         let spade = item["spade_a"]
             .as_str()
@@ -135,15 +139,15 @@ impl Providers {
                 .media
                 .register_qishui(&url, spade)
                 .await
-                .map_err(|error| error.with_upstream(model_response))?;
+                .map_err(|error| model_response.private_error(error))?;
         } else if item["encrypt"] == true
             || item["encrypt"] == 1
             || model["encrypt"] == true
             || model["encrypt"] == 1
         {
-            return Err(ApiError::platform(StatusCode::BAD_GATEWAY, model_response));
+            return Err(model_response.error(StatusCode::BAD_GATEWAY));
         }
-        MusicUrl::new(url, quality).map_err(|error| error.with_upstream(model_response))
+        MusicUrl::new(url, quality).map_err(|error| model_response.private_error(error))
     }
 
     pub(super) async fn qishui_info(&self, id: &str) -> Result<SongInfo> {
@@ -152,7 +156,7 @@ impl Providers {
             .get("track")
             .or_else(|| b.pointer("/seo_track/track"))
             .or_else(|| b.pointer("/data/track"))
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &b))?;
+            .ok_or_else(|| b.error(StatusCode::NOT_FOUND))?;
         let cover = i["album"]["url_cover"]["urls"][0]
             .as_str()
             .map(str::to_owned);
@@ -178,7 +182,7 @@ impl Providers {
             .into_item(&["/lyric/content", "/data/lyric/content"])?;
         let text = lyric
             .as_str()
-            .ok_or_else(|| ApiError::platform(StatusCode::BAD_GATEWAY, &lyric))?;
+            .ok_or_else(|| lyric.error(StatusCode::BAD_GATEWAY))?;
         Ok(lyrics::krc(text))
     }
 }

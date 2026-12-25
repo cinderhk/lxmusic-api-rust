@@ -36,16 +36,16 @@ impl Providers {
             self.json(request).await?
         };
         if body["code"] != 0 {
-            return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &body));
+            return Err(body.error(StatusCode::BAD_GATEWAY));
         }
         Ok(body)
     }
 
-    async fn tx_track(&self, id: &str) -> Result<UpstreamJson> {
+    pub(super) async fn tx_track(&self, id: &str) -> Result<UpstreamJson> {
         let req = if id.bytes().all(|v| v.is_ascii_digit()) {
             let id = id
                 .parse::<u64>()
-                .map_err(|_| ApiError::bad("QQ 数字 ID 超出范围"))?;
+                .map_err(|err| ApiError::bad("QQ 数字 ID 超出范围").caused_by(&err))?;
             json!({"module":"music.trackInfo.UniformRuleCtrl","method":"CgiGetTrackInfo","param":{"types":[1],"ids":[id],"ctx":0}})
         } else {
             json!({"module":"music.pf_song_detail_svr","method":"get_song_detail_yqq","param":{"song_type":0,"song_mid":id}})
@@ -54,7 +54,7 @@ impl Providers {
             .tx_request(json!({"comm":self.tx_comm(None),"req":req}))
             .await?;
         if b["req"]["code"] != 0 {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         b.into_item(&["/req/data/track_info", "/req/data/tracks/0"])
     }
@@ -89,7 +89,7 @@ impl Providers {
             let mid = string(&track["mid"]);
             let media = string(&track["file"]["media_mid"]);
             if mid.is_empty() || media.is_empty() {
-                return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &track));
+                return Err(track.error(StatusCode::BAD_GATEWAY));
             }
             (mid, media)
         };
@@ -121,7 +121,7 @@ impl Providers {
                 missing_url = purl.is_empty(),
                 "Playback URL unavailable"
             );
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         let base = data["sip"]
             .as_array()
@@ -133,8 +133,8 @@ impl Providers {
             .unwrap_or("https://ws.stream.qqmusic.qq.com/");
         let url = reqwest::Url::parse(base)
             .and_then(|u| u.join(&purl))
-            .map_err(|_| ApiError::platform(StatusCode::BAD_GATEWAY, &b))?;
-        MusicUrl::new(url.to_string(), quality).map_err(|error| error.with_upstream(&b))
+            .map_err(|err| b.error(StatusCode::BAD_GATEWAY).caused_by(&err))?;
+        MusicUrl::new(url.to_string(), quality).map_err(|error| b.private_error(error))
     }
 
     pub(super) async fn tx_lyric(&self, id: &str) -> Result<Lyric> {
@@ -153,19 +153,18 @@ impl Providers {
             }))
             .await?;
         if b["req"]["code"] != 0 {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         let data = first(&b, "/req/data")?;
         let mut result = lyrics::word_timed(
-            &lyrics::qrc_decode(&string(&data["lyric"]))
-                .map_err(|error| error.with_upstream(&b))?,
+            &lyrics::qrc_decode(&string(&data["lyric"])).map_err(|error| b.private_error(error))?,
         );
         for (field, target) in [("trans", &mut result.trans), ("roma", &mut result.roma)] {
             let text = string(&data[field]);
             if !text.is_empty() {
                 *target = Some(
                     lyrics::word_timed(
-                        &lyrics::qrc_decode(&text).map_err(|error| error.with_upstream(&b))?,
+                        &lyrics::qrc_decode(&text).map_err(|error| b.private_error(error))?,
                     )
                     .lyric,
                 );

@@ -1,7 +1,7 @@
 use crate::{
     app::AppState,
     config::{Config, Kuwo},
-    database::{Database, storage_error},
+    database::{Database, sqlite_error},
     error::{ApiError, Result},
 };
 use axum::{
@@ -101,12 +101,17 @@ pub(super) struct Update {
     add: Vec<String>,
 }
 
+fn invalid_json(err: JsonRejection) -> ApiError {
+    crate::logging::RequestFields::rejected("json", err.status());
+    invalid()
+}
+
 fn invalid() -> ApiError {
     ApiError::bad("设置值无效，请检查输入")
 }
 
 fn read(db: &Connection) -> Result<Config> {
-    Database::read_config(db).map_err(|_| invalid())
+    Database::read_config(db).map_err(|err| invalid().caused_by(err.as_ref()))
 }
 
 fn check_revision(expected: &str, data: impl Hash) -> Result<()> {
@@ -133,7 +138,7 @@ pub(super) async fn restart(
     State(state): State<AppState>,
     body: std::result::Result<Json<Restart>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let Json(request) = body.map_err(|_| invalid())?;
+    let Json(request) = body.map_err(invalid_json)?;
     let _guard = state.reload_lock.lock().await;
     check_running(&state)?;
     let saved = state.database.run(|db| Ok(read(db))).await??;
@@ -153,8 +158,8 @@ pub(super) async fn restart(
             probe.set_port(0);
         }
         tokio::net::TcpListener::bind(probe).await.map_err(|err| {
-            tracing::warn!(listen = %target, error = %err, "Restart listener check failed");
-            ApiError::new(StatusCode::CONFLICT, "无法监听新地址，请检查 IP 或端口占用")
+            tracing::debug!(listen = %target, os_code = err.raw_os_error(), "Restart listener check failed");
+            ApiError::new(StatusCode::CONFLICT, "无法监听新地址，请检查 IP 或端口占用").caused_by(&err)
         })?;
     }
     if crate::app::restart_executable().is_none() || state.restarting.send(true).is_err() {
@@ -163,7 +168,7 @@ pub(super) async fn restart(
             "当前实例无法自行重启",
         ));
     }
-    tracing::debug!(current = %current, target = %target, systemd = crate::app::systemd_managed(), "Restart requested");
+    tracing::info!(current = %current, target = %target, systemd = crate::app::systemd_managed(), "Restart requested");
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"status": "restarting", "listen": target})),
@@ -182,7 +187,7 @@ pub(super) async fn update(
     State(state): State<AppState>,
     body: std::result::Result<Json<Update>, JsonRejection>,
 ) -> Result<Json<Value>> {
-    let Json(update) = body.map_err(|_| invalid())?;
+    let Json(update) = body.map_err(invalid_json)?;
     let accounts = state.providers.accounts.clone();
     let lock = state.reload_lock.clone().lock_owned().await;
     check_running(&state)?;
@@ -190,12 +195,12 @@ pub(super) async fn update(
         .database
         .run(move |db| {
             let _guard = lock;
-            let changes = tracing::enabled!(tracing::Level::DEBUG)
+            let changes = tracing::enabled!(tracing::Level::INFO)
                 .then(|| json!(update.changes.keys().collect::<Vec<_>>()).to_string());
             let result = save(db, update, &accounts.config()).map(|cfg| {
                 accounts.set_signing_keys(cfg.server.signing_keys.clone());
                 let response = view(&cfg, &accounts.config());
-                tracing::debug!(
+                tracing::info!(
                     changes = changes.as_deref(),
                     pending = %response["pending"],
                     signing_keys = cfg.server.signing_keys.len(),
@@ -211,7 +216,7 @@ pub(super) async fn update(
 fn save(db: &mut Connection, mut update: Update, running: &Config) -> Result<Config> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage_error)?;
+        .map_err(sqlite_error)?;
     let before = read(&tx)?;
     let current = values(&before);
     let mut keys = before.server.signing_keys;
@@ -260,7 +265,7 @@ fn save(db: &mut Connection, mut update: Update, running: &Config) -> Result<Con
     {
         return Err(ApiError::bad("签名密钥不能与管理密钥相同"));
     }
-    tx.commit().map_err(storage_error)?;
+    tx.commit().map_err(sqlite_error)?;
     Ok(after)
 }
 
@@ -274,7 +279,7 @@ fn write_setting(db: &Connection, key: &str, value: Value) -> Result<()> {
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![key, text],
     )
-    .map_err(storage_error)?;
+    .map_err(sqlite_error)?;
     Ok(())
 }
 
@@ -299,7 +304,7 @@ pub(super) async fn update_kuwo(
     State(state): State<AppState>,
     body: std::result::Result<Json<KuwoUpdate>, JsonRejection>,
 ) -> Result<Json<Value>> {
-    let Json(update) = body.map_err(|_| invalid())?;
+    let Json(update) = body.map_err(invalid_json)?;
     let accounts = state.providers.accounts.clone();
     let lock = state.reload_lock.clone().lock_owned().await;
     check_running(&state)?;
@@ -308,7 +313,7 @@ pub(super) async fn update_kuwo(
         .run(move |db| {
             let _guard = lock;
             Ok(save_kuwo(db, update).map(|kw| {
-                tracing::debug!(
+                tracing::info!(
                     platform = "kw",
                     enabled = kw.enabled,
                     mode = %kw.request_mode,
@@ -325,7 +330,7 @@ pub(super) async fn update_kuwo(
 fn save_kuwo(db: &mut Connection, update: KuwoUpdate) -> Result<Kuwo> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage_error)?;
+        .map_err(sqlite_error)?;
     check_revision(&update.revision, &read(&tx)?.kw)?;
     let kw = update.config;
     write_setting(&tx, "kw.enabled", Value::Bool(kw.enabled))?;
@@ -333,6 +338,6 @@ fn save_kuwo(db: &mut Connection, update: KuwoUpdate) -> Result<Kuwo> {
     write_setting(&tx, "kw.user", Value::String(kw.user))?;
     write_setting(&tx, "kw.source_list", json!(kw.source_list))?;
     let saved = read(&tx)?.kw;
-    tx.commit().map_err(storage_error)?;
+    tx.commit().map_err(sqlite_error)?;
     Ok(saved)
 }

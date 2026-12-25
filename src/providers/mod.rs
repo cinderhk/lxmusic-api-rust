@@ -10,12 +10,15 @@ use crate::{
     accounts::{Accounts, Mode, Selection},
     config::Config,
     error::{ApiError, Result},
+    logging::{
+        UpstreamLog,
+        upstream::{self, HttpBody, Kind},
+    },
     model::{Lyric, MusicUrl, Quality, SongInfo, Source},
 };
 use reqwest::{Client, Method, RequestBuilder, Url};
 use serde_json::Value;
 use std::{
-    fmt,
     ops::Deref,
     sync::{
         Arc,
@@ -27,8 +30,38 @@ use std::{
 pub(crate) struct UpstreamJson {
     value: Value,
     raw: String,
+    pub(crate) status: reqwest::StatusCode,
 }
 impl UpstreamJson {
+    pub(crate) fn parse(response: HttpBody) -> Result<Self> {
+        let status = response.status;
+        let raw = response.into_text()?;
+        let value = serde_json::from_str(&raw).map_err(|err| {
+            ApiError::platform(reqwest::StatusCode::BAD_GATEWAY, &raw)
+                .with_http_status(status)
+                .caused_by(&err)
+        })?;
+        Ok(Self { value, raw, status })
+    }
+
+    pub(crate) fn detail(&self) -> UpstreamLog {
+        UpstreamLog::http(self.status).with_response(self.raw.as_bytes())
+    }
+
+    pub(crate) fn attach(&self, err: ApiError) -> ApiError {
+        let mut detail = err.detail().with_response(self.raw.as_bytes());
+        detail.status = Some(self.status);
+        err.with_log(detail)
+    }
+
+    fn error(&self, status: reqwest::StatusCode) -> ApiError {
+        ApiError::platform(status, &self.raw).with_http_status(self.status)
+    }
+
+    fn private_error(&self, err: ApiError) -> ApiError {
+        err.with_upstream(&self.raw).with_http_status(self.status)
+    }
+
     // 只保留需要的子对象，错误响应仍使用平台原文。
     fn into_item(mut self, paths: &[&str]) -> Result<Self> {
         for path in paths {
@@ -37,7 +70,7 @@ impl UpstreamJson {
                 return Ok(self);
             }
         }
-        Err(ApiError::platform(reqwest::StatusCode::NOT_FOUND, &self))
+        Err(self.error(reqwest::StatusCode::NOT_FOUND))
     }
 }
 impl Deref for UpstreamJson {
@@ -46,12 +79,6 @@ impl Deref for UpstreamJson {
         &self.value
     }
 }
-impl fmt::Display for UpstreamJson {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.raw)
-    }
-}
-
 #[derive(Clone)]
 pub struct Providers {
     pub(crate) accounts: Arc<Accounts>,
@@ -91,36 +118,26 @@ impl Providers {
     }
 
     pub(crate) fn request(&self, method: Method, target: &str) -> Result<RequestBuilder> {
-        let url = Url::parse(target).map_err(|_| ApiError::upstream("平台地址格式错误"))?;
+        let url = Url::parse(target)
+            .map_err(|err| ApiError::upstream("平台地址格式错误").caused_by(&err))?;
         Ok(self.client.request(method, url))
     }
 
-    pub(crate) async fn bytes(&self, request: RequestBuilder) -> Result<Vec<u8>> {
-        let limit = self.config.server.max_response_bytes;
-        if self.selected.is_some() {
-            crate::logging::fetch_private(request, limit).await
+    pub(crate) async fn bytes(&self, request: RequestBuilder) -> Result<HttpBody> {
+        let kind = if self.selected.is_some() {
+            Kind::Private
         } else {
-            crate::logging::fetch(request, limit).await
-        }
+            Kind::Public
+        };
+        upstream::fetch_response(request, self.config.server.max_response_bytes, kind).await
     }
 
     pub(crate) async fn json(&self, request: RequestBuilder) -> Result<UpstreamJson> {
-        let raw = self.text(request).await?;
-        let value = serde_json::from_str(&raw).map_err(|error| {
-            tracing::error!(
-                line = error.line(),
-                column = error.column(),
-                "Failed to parse upstream JSON"
-            );
-            ApiError::platform(reqwest::StatusCode::BAD_GATEWAY, &raw)
-        })?;
-        Ok(UpstreamJson { value, raw })
+        UpstreamJson::parse(self.bytes(request).await?)
     }
 
     pub(crate) async fn text(&self, request: RequestBuilder) -> Result<String> {
-        String::from_utf8(self.bytes(request).await?).map_err(|error| {
-            ApiError::platform_body(reqwest::StatusCode::BAD_GATEWAY, error.as_bytes())
-        })
+        self.bytes(request).await?.into_text()
     }
 
     fn pick<'a, T>(&self, source: Source, candidates: &'a [T]) -> Option<&'a T> {
@@ -175,7 +192,7 @@ impl Providers {
         };
         let result = tokio::time::timeout(Duration::from_secs(s.config.server.timeout_secs), fetch)
             .await
-            .unwrap_or_else(|_| Err(ApiError::timeout()));
+            .unwrap_or_else(|err| Err(ApiError::timeout().caused_by(&err)));
         // 能播放公开曲目不能证明登录有效，也不能推迟登录检查。
         if let Some(issue) = result.as_ref().err().and_then(|e| e.account_issue) {
             self.accounts.report_issue(s, issue);
@@ -207,7 +224,8 @@ impl Providers {
                 reqwest::StatusCode::GATEWAY_TIMEOUT => "平台响应超时",
                 _ => "平台请求失败，请检查账号状态和上游服务",
             };
-            ApiError::new(e.status, message)
+            let public = ApiError::new(e.status, message);
+            e.for_client(public)
         })
     }
 
@@ -275,7 +293,7 @@ pub(crate) fn first<'a>(value: &'a UpstreamJson, path: &str) -> Result<&'a Value
     value
         .pointer(path)
         .filter(|v| !v.is_null())
-        .ok_or_else(|| ApiError::platform(reqwest::StatusCode::NOT_FOUND, value))
+        .ok_or_else(|| value.error(reqwest::StatusCode::NOT_FOUND))
 }
 pub(crate) fn check_quality(
     actual: Quality,
@@ -290,6 +308,6 @@ pub(crate) fn check_quality(
     if actual == requested {
         Ok(())
     } else {
-        Err(ApiError::platform(reqwest::StatusCode::NOT_FOUND, response))
+        Err(response.error(reqwest::StatusCode::NOT_FOUND))
     }
 }

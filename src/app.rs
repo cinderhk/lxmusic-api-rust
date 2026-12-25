@@ -1,7 +1,7 @@
 use crate::{
     config::Config,
     error::{ApiError, Result},
-    logging::{JsonResponse, cache_response},
+    logging::{JsonResponse, RequestFields, cache_response},
     model::{Quality, Source},
     providers::Providers,
 };
@@ -113,7 +113,7 @@ async fn authenticate(
     next: Next,
 ) -> Result<Response> {
     if !axum::body::HttpBody::is_end_stream(request.body()) {
-        tracing::debug!(reason = "unexpected_body", "Signature rejected");
+        tracing::debug!(body_present = true, "Signature rejected");
         return Err(crate::signature::denied());
     }
     let proof = crate::signature::verify(
@@ -175,21 +175,33 @@ struct MusicQuery {
 type QueryResult = std::result::Result<Query<MusicQuery>, QueryRejection>;
 
 fn parse_query(q: QueryResult, state: &AppState) -> Result<(Source, String, Option<String>)> {
-    let Query(q) = q.map_err(|_| {
+    let Query(q) = q.map_err(|err| {
+        RequestFields::rejected("query", err.status());
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "需要 source 和 songId 查询参数",
         )
     })?;
     let source = Source::parse(&q.source)?;
+    let id = source.validate_id(&q.song_id);
+    RequestFields {
+        platform: Some(source.as_str()),
+        song_id: id.as_ref().ok().cloned(),
+        quality: q
+            .quality
+            .as_deref()
+            .and_then(|q| Quality::parse(q).ok())
+            .map(Quality::as_str),
+        ..Default::default()
+    }
+    .record();
     if !state.providers.enabled(source) {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "该平台已在配置中禁用",
         ));
     }
-    let id = source.validate_id(&q.song_id)?;
-    Ok((source, id, q.quality))
+    Ok((source, id?, q.quality))
 }
 
 enum Action {
@@ -261,14 +273,11 @@ async fn handle(state: &AppState, source: Source, id: &str, operation: Action) -
             .as_ref()
             .is_some_and(|lx| lx.sources.contains(&source));
     if delegated {
-        let _permit = state
-            .permits
-            .try_acquire()
-            .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "请求过多，请稍后重试"))?;
-        return operation
-            .execute(&state.providers, source, id)
-            .await
-            .map(|value| cache_response(value, "bypass"));
+        let _permit = state.permits.try_acquire().map_err(|err| {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "请求过多，请稍后重试").caused_by(&err)
+        })?;
+        let result = operation.execute(&state.providers, source, id).await;
+        return Ok(cache_response(result, "bypass"));
     }
     if let Some(value) = cache.get(&key).await {
         return Ok(cache_response(value, "hit"));
@@ -278,17 +287,14 @@ async fn handle(state: &AppState, source: Source, id: &str, operation: Action) -
     let result = cache
         .try_get_with(key, async {
             initialized = true;
-            let _permit = state.permits.try_acquire().map_err(|_| {
-                ApiError::new(StatusCode::TOO_MANY_REQUESTS, "请求过多，请稍后重试")
+            let _permit = state.permits.try_acquire().map_err(|err| {
+                ApiError::new(StatusCode::TOO_MANY_REQUESTS, "请求过多，请稍后重试").caused_by(&err)
             })?;
             let timeout_secs = state.config.server.timeout_secs;
             let fetch = operation.execute(&state.providers, source, id);
             tokio::time::timeout(Duration::from_secs(timeout_secs), fetch)
                 .await
-                .map_err(|_| {
-                    tracing::error!(timeout_secs, "Source request timed out");
-                    ApiError::timeout()
-                })?
+                .map_err(|err| ApiError::timeout().caused_by(&err))?
         })
         .await;
     let result = result.map_err(|e: Arc<ApiError>| (*e).clone());

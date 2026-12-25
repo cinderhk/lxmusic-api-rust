@@ -107,7 +107,7 @@ impl MusicUrl {
     pub fn new(url: impl Into<String>, quality: Quality) -> Result<Self> {
         let url = url.into();
         let parsed = reqwest::Url::parse(&url)
-            .map_err(|_| ApiError::upstream("本地校验：上游播放地址无效"))?;
+            .map_err(|err| ApiError::upstream("本地校验：上游播放地址无效").caused_by(&err))?;
         if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
             return Err(ApiError::upstream(
                 "本地校验：上游播放地址不是 HTTP(S) 地址",

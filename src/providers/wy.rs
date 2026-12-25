@@ -1,7 +1,7 @@
 use super::{Providers, UpstreamJson, check_quality, first};
 use crate::{
     crypto::netease_eapi,
-    error::{ApiError, Result},
+    error::Result,
     lyrics,
     model::{Lyric, MusicUrl, Quality, SongInfo, duration, singers, string},
 };
@@ -43,23 +43,23 @@ impl Providers {
             .await?;
         let data = first(&body, "/data/0")?;
         if !data["freeTrialInfo"].is_null() {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &body));
+            return Err(body.error(StatusCode::NOT_FOUND));
         }
         let url = data["url"]
             .as_str()
             .filter(|url| !url.is_empty())
-            .ok_or_else(|| ApiError::platform(StatusCode::NOT_FOUND, &body))?;
+            .ok_or_else(|| body.error(StatusCode::NOT_FOUND))?;
         let actual = match data["level"].as_str() {
             Some("standard") => Quality::K128,
             Some("exhigh") => Quality::K320,
             Some("lossless") => Quality::Flac,
             Some("hires") => Quality::Hires,
             _ => {
-                return Err(ApiError::platform(StatusCode::BAD_GATEWAY, &body));
+                return Err(body.error(StatusCode::BAD_GATEWAY));
             }
         };
         check_quality(actual, quality, &body)?;
-        MusicUrl::new(url, actual).map_err(|error| error.with_upstream(&body))
+        MusicUrl::new(url, actual).map_err(|error| body.private_error(error))
     }
 
     pub(super) async fn wy_info(&self, id: &str) -> Result<SongInfo> {
@@ -91,7 +91,7 @@ impl Providers {
             )
             .await?;
         if b["code"] != 200 {
-            return Err(ApiError::platform(StatusCode::NOT_FOUND, &b));
+            return Err(b.error(StatusCode::NOT_FOUND));
         }
         let yrc = string(&b["yrc"]["lyric"]);
         let mut result = if yrc.is_empty() {

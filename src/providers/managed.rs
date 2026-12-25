@@ -2,7 +2,7 @@ use super::{Providers, UpstreamJson, epoch};
 use crate::{
     accounts::Outcome,
     error::{ApiError, Result},
-    logging::CheckDetails,
+    logging::{CheckDetails, UpstreamLog, upstream},
     model::{MusicUrl, Quality, Source},
 };
 use reqwest::{RequestBuilder, StatusCode};
@@ -61,14 +61,15 @@ impl Providers {
                 account_issue(source, body).or_else(|| account_issue(source, &body[request_key]))
             }
             Err(e)
-                if e.upstream_status
+                if e.detail()
+                    .status
                     .is_some_and(|s| s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS) =>
             {
                 serde_json::from_str(&e.message)
                     .ok()
                     .and_then(|v| account_issue(source, &v))
                     .or_else(|| {
-                        (e.upstream_status == Some(StatusCode::UNAUTHORIZED))
+                        (e.detail().status == Some(StatusCode::UNAUTHORIZED))
                             .then_some(Outcome::Expired)
                     })
             }
@@ -84,7 +85,10 @@ impl Providers {
                 },
             );
             err.account_issue = Some(issue);
-            return Err(err);
+            return Err(match result {
+                Err(upstream) => upstream.for_client(err),
+                Ok(body) => err.with_log(body.detail()),
+            });
         }
         result
     }
@@ -104,13 +108,12 @@ impl Providers {
             .ok_or_else(|| ApiError::upstream("缺少托管配置"))?;
         let mid;
         let id = if source == Source::Tx && id.bytes().all(|b| b.is_ascii_digit()) {
-            mid = self
-                .tx_info(id)
-                .await?
-                .qq
-                .and_then(|v| v["songMid"].as_str().map(str::to_owned))
+            let track = self.tx_track(id).await?;
+            mid = track["mid"]
+                .as_str()
                 .filter(|s| source.validate_id(s).is_ok())
-                .ok_or_else(|| ApiError::missing("缺少 songmid"))?;
+                .ok_or_else(|| track.attach(ApiError::missing("缺少 songmid")))?
+                .to_owned();
             &mid
         } else {
             id
@@ -122,27 +125,39 @@ impl Providers {
             id,
             quality.as_str()
         );
-        let bytes = crate::logging::fetch_private(
+        let response = upstream::fetch_response(
             self.control
                 .get(target)
                 .header("X-Request-User", &lx.user)
                 .header("X-Request-Key", &lx.key),
             self.config.server.max_response_bytes,
+            upstream::Kind::Private,
         )
         .await
-        .map_err(|_| ApiError::upstream("托管服务请求失败"))?;
-        let body: Value =
-            serde_json::from_slice(&bytes).map_err(|_| ApiError::upstream("无效的托管服务响应"))?;
-        match body["code"].as_i64() {
+        .map_err(|err| err.for_client(ApiError::upstream("托管服务请求失败")))?;
+        let body = UpstreamJson::parse(response)
+            .map_err(|err| err.for_client(ApiError::upstream("无效的托管服务响应")))?;
+        let code = body["code"].as_i64();
+        let failure = |public: ApiError| {
+            let mut detail = body.detail();
+            detail.error = public.detail().error;
+            detail.code = UpstreamLog::code_value(&body["code"]);
+            public.with_log(detail)
+        };
+        match code {
             Some(0) => {}
-            Some(2) => return Err(ApiError::missing("托管平台无法提供该歌曲或音质")),
+            Some(2) => return Err(failure(ApiError::missing("托管平台无法提供该歌曲或音质"))),
             Some(5) => {
-                return Err(ApiError::new(
+                return Err(failure(ApiError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "托管服务请求过多",
-                ));
+                )));
             }
-            _ => return Err(ApiError::upstream("托管服务拒绝请求，请检查服务状态和授权")),
+            _ => {
+                return Err(failure(ApiError::upstream(
+                    "托管服务拒绝请求，请检查服务状态和授权",
+                )));
+            }
         }
         let extra = &body["extra"];
         if extra["expire"]["canExpire"] == true
@@ -150,19 +165,20 @@ impl Providers {
                 .as_u64()
                 .is_some_and(|ts| ts <= epoch())
         {
-            return Err(ApiError::upstream("托管服务返回了过期链接"));
+            return Err(failure(ApiError::upstream("托管服务返回了过期链接")));
         }
         if let Some(actual) = extra["quality"]["result"].as_str()
             && Quality::parse(actual).ok() != Some(quality)
         {
-            return Err(ApiError::missing("托管平台返回音质不符"));
+            return Err(failure(ApiError::missing("托管平台返回音质不符")));
         }
         MusicUrl::new(
             body["data"]
                 .as_str()
-                .ok_or_else(|| ApiError::missing("托管服务未返回播放链接"))?,
+                .ok_or_else(|| failure(ApiError::missing("托管服务未返回播放链接")))?,
             quality,
         )
+        .map_err(failure)
     }
 }
 
@@ -177,22 +193,13 @@ fn tx_login_outcome(body: &Value, expected_uin: &str, details: &mut CheckDetails
         match code.as_i64() {
             Some(0) => {}
             Some(1000 | 104400 | 104401) => {
-                details.reason = Some("login_expired");
                 return Outcome::Expired;
             }
             Some(500003 | 500020) => {
-                details.reason = Some("temporary_rejection");
                 details.retry_after_secs = Some(120);
                 return Outcome::TemporaryFailure;
             }
-            other => {
-                details.reason = Some(if other.is_some() {
-                    "request_error"
-                } else {
-                    "missing_or_invalid_code"
-                });
-                return Outcome::Unknown;
-            }
+            _ => return Outcome::Unknown,
         }
     }
 
@@ -200,23 +207,19 @@ fn tx_login_outcome(body: &Value, expected_uin: &str, details: &mut CheckDetails
         .into_iter()
         .find_map(|key| data[key].as_object().filter(|v| !v.is_empty()))
     else {
-        details.reason = Some("missing_login_profile");
         return Outcome::Unknown;
     };
     // GetLoginUserInfo may return a profile without a UIN. Never ignore a conflicting ID.
     if let Some(id) = info.get("uin") {
         let uin = crate::model::string(id);
         if uin.trim().is_empty() || uin == "0" {
-            details.reason = Some("invalid_uin");
             return Outcome::Unknown;
         }
         let matches = uin == expected_uin;
         details.uin_matches = Some(matches);
         if !matches {
-            details.reason = Some("uin_mismatch");
             return Outcome::Unknown;
         }
-        details.reason = Some("uin_matched");
         return Outcome::Valid;
     }
     if ["nick", "nickname", "logo"]
@@ -224,10 +227,8 @@ fn tx_login_outcome(body: &Value, expected_uin: &str, details: &mut CheckDetails
         .filter_map(|key| info.get(key).and_then(Value::as_str))
         .any(|v| !v.trim().is_empty())
     {
-        details.reason = Some("profile_present");
         return Outcome::Valid;
     }
-    details.reason = Some("missing_login_profile");
     Outcome::Unknown
 }
 
@@ -285,28 +286,26 @@ impl Providers {
         } else {
             "request"
         };
-        // Capture numeric codes before mapping an expired login to a local error.
+        // Retain the codes before applying the account state transition.
         match &response {
             Ok(body) => {
-                details.code = body["code"]
-                    .as_i64()
-                    .or_else(|| body["status_code"].as_i64());
+                details.upstream.status = Some(body.status);
+                details.upstream.code = UpstreamLog::code_value(&body["code"])
+                    .or_else(|| UpstreamLog::code_value(&body["status_code"]));
                 let request = &body[request_key];
                 details.request_code = request["code"].as_i64();
                 details.request_subcode = request["subcode"].as_i64();
             }
-            Err(e) => details.upstream_status = e.upstream_status.map(|s| s.as_u16()),
+            Err(e) => details.upstream = e.detail(),
         }
         let b = match scoped.classify_account_response(response, request_key) {
             Ok(b) => b,
             Err(e) => {
-                details.reason = Some(match e.account_issue {
-                    Some(Outcome::Expired) => "login_expired",
-                    Some(Outcome::VerificationRequired) => "verification_required",
-                    _ if e.status == StatusCode::GATEWAY_TIMEOUT => "timeout",
-                    _ if details.upstream_status.is_some() => "http_error",
-                    _ => "upstream_failure",
-                });
+                let log = e.detail();
+                details.upstream = UpstreamLog {
+                    code: details.upstream.code.take().or(log.code),
+                    ..log
+                };
                 return e.account_issue.unwrap_or(Outcome::TemporaryFailure);
             }
         };
@@ -316,7 +315,7 @@ impl Providers {
                     .as_str()
                     .is_some_and(|v| !v.trim().is_empty() && v != "0")
         }
-        match s.source {
+        let outcome = match s.source {
             Source::Wy
                 if b["code"] == 200
                     && (identified(&b["account"]["id"]) || identified(&b["profile"]["userId"])) =>
@@ -345,18 +344,17 @@ impl Providers {
                 if valid {
                     Outcome::Valid
                 } else {
-                    details.reason = Some("missing_account_id");
                     Outcome::Unknown
                 }
             }
-            _ => {
-                details.reason = Some(if s.source == Source::Wy && b["code"] == 200 {
-                    "missing_account_id"
-                } else {
-                    "unrecognized_account_response"
-                });
-                Outcome::Unknown
-            }
+            _ => Outcome::Unknown,
+        };
+        if outcome != Outcome::Valid {
+            details.upstream = UpstreamLog {
+                code: details.upstream.code.take(),
+                ..b.detail()
+            };
         }
+        outcome
     }
 }

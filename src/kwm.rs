@@ -21,7 +21,6 @@ pub fn audio_query(
     let plain = format!(
         "user={user}&android_id={user}&prod=kwplayer_ar_12.0.4.2&corp=kuwo&newver=3&vipver=12.0.4.2&source={source}&p2p=1&q36=31a94ac55b43ed06dfae1cf010001b81931a&approval=false&loginUid=0&loginSid=0&appuid=2842079876&allpay=0&notrace=0&oaid=&type=convert_url_with_sign&format=mp3|aac&sig=0&priority=bitrate&network=WIFI&localUid=-1&mode=audition&token=&bc_token=&uid=2842079876&downloadPay=111111111111&playPay=111111111111&payUid=0&isstar=false&surl=1&apiv=1&aiOp=%7B%22a%22%3A%221%3B1%22%2C%22b%22%3A%220%3B0%3B0%3B0%22%7D&dev_type=Pixel 5&rid={rid}&br={br}&timestamp={timestamp}"
     );
-    tracing::debug!(platform = "kw", params = %crate::logging::form(&plain), "Parameters before signing");
     let mut bytes = plain.into_bytes();
     bytes.resize(bytes.len().div_ceil(8) * 8, 0);
     Ok(STANDARD.encode(kwdes(&bytes, false)?))

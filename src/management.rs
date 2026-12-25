@@ -2,7 +2,7 @@ use crate::{
     accounts::{Job, LoginChange, Mode, Outcome},
     app::AppState,
     error::{ApiError, Result},
-    logging::upstream::{self, Kind},
+    logging::{AccountTask, RequestFields, UpstreamLog, upstream},
     login,
     model::Source,
     request_context::RequestContext,
@@ -114,6 +114,16 @@ async fn action(
     Path((name, action)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let source = Source::parse(&name)?;
+    if !matches!(action.as_str(), "check" | "renew") || source == Source::Kw {
+        RequestFields {
+            platform: Some(source.as_str()),
+            action: ["pause", "resume", "check", "renew"]
+                .into_iter()
+                .find(|&v| v == action.as_str()),
+            ..Default::default()
+        }
+        .record();
+    }
     if source == Source::Kw {
         return Err(ApiError::missing("账号操作不存在"));
     }
@@ -142,9 +152,24 @@ struct LoginRequest {
 async fn login_action(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    Json(body): Json<LoginRequest>,
+    body: std::result::Result<Json<LoginRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response> {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(err) => {
+            RequestFields::rejected("json", err.status());
+            return Ok(err.into_response());
+        }
+    };
     let source = Source::parse(&name)?;
+    RequestFields {
+        platform: Some(source.as_str()),
+        action: ["begin", "begin_sim", "cancel", "confirm", "poll", "logout"]
+            .into_iter()
+            .find(|&v| v == body.action.as_str()),
+        ..Default::default()
+    }
+    .record();
     let accounts = &state.providers.accounts;
     let selected = accounts.for_management(source)?;
     if !login::supports_login(source)
@@ -156,7 +181,7 @@ async fn login_action(
     let _permit = selected
         .gate
         .try_acquire()
-        .map_err(|_| ApiError::new(StatusCode::CONFLICT, "账号忙，请稍后重试"))?;
+        .map_err(|err| ApiError::new(StatusCode::CONFLICT, "账号忙，请稍后重试").caused_by(&err))?;
     let logins = &state.logins;
     let request = async {
         match body.action.as_str() {
@@ -189,26 +214,14 @@ async fn login_action(
     };
     let data = tokio::time::timeout(Duration::from_secs(25), request)
         .await
-        .unwrap_or_else(|_| Err(ApiError::timeout()))
-        .inspect_err(|err| {
-            let action = match body.action.as_str() {
-                op @ ("begin" | "begin_sim" | "cancel" | "confirm" | "poll" | "logout") => op,
-                _ => "unknown",
-            };
-            tracing::debug!(
-                platform = source.as_str(),
-                action,
-                upstream_status = err.upstream_status.map(|status| status.as_u16()),
-                timeout = err.status == StatusCode::GATEWAY_TIMEOUT,
-                "Login operation failed"
-            );
-        })?;
-    let log = crate::logging::LoginLog {
-        action: body.action,
-        outcome: data["status"].as_str().unwrap_or("unknown").to_owned(),
-    };
+        .unwrap_or_else(|err| Err(ApiError::timeout().caused_by(&err)))?;
+    let result = data["status"].as_str().map(str::to_owned);
     let mut response = Json(data).into_response();
-    response.extensions_mut().insert(log);
+    if let Some(result) = result {
+        response
+            .extensions_mut()
+            .insert(crate::logging::LoginResult(result));
+    }
     Ok(response)
 }
 
@@ -257,6 +270,9 @@ impl AppState {
             admin_enabled = !self.config.accounts.admin_key.is_empty(),
             check_secs = self.config.accounts.check_secs,
             web_refresh_secs = self.config.accounts.web_refresh_secs,
+            warning_secs = self.config.accounts.warning_secs,
+            reload_secs = self.config.accounts.reload_secs,
+            webhook_enabled = !self.config.accounts.webhook_url.is_empty(),
             "Account settings"
         );
         let reload_secs = self.config.accounts.reload_secs;
@@ -265,7 +281,20 @@ impl AppState {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(reload_secs)).await;
-                    let _ = state.reload_accounts().await;
+                    RequestContext::background()
+                        .scope(async {
+                            if let Err(error) = state.reload_accounts().await {
+                                let detail = error.detail();
+                                tracing::error!(
+                                    status = error.status.as_u16(),
+                                    error = detail.error.as_deref(),
+                                    sqlite_code = detail.sqlite_code,
+                                    incomplete = detail.incomplete.then_some(true),
+                                    "Account reload failed"
+                                );
+                            }
+                        })
+                        .await;
                 }
             });
         }
@@ -278,13 +307,9 @@ impl AppState {
                 state.logins.prune();
                 let jobs = state.providers.accounts.due();
                 for source in jobs {
-                    if let Err(err) = state.account_job(source, None).await {
-                        tracing::warn!(
-                            platform = source.as_str(),
-                            status = err.status.as_u16(),
-                            "Account task failed"
-                        );
-                    }
+                    let _ = RequestContext::background()
+                        .scope(state.account_job(source, None))
+                        .await;
                 }
             }
         });
@@ -294,13 +319,9 @@ impl AppState {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     for event in state.providers.accounts.take_events() {
-                        if state
-                            .notify(&state.config.accounts.webhook_url, &event)
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!("Account notification failed");
-                        }
+                        RequestContext::background()
+                            .scope(state.notify_webhook(&event))
+                            .await;
                     }
                 }
             });
@@ -313,16 +334,47 @@ impl AppState {
         let _guard = self.reload_lock.lock().await;
         let accounts = &self.providers.accounts;
         let result = tokio::task::spawn_blocking(RequestContext::wrap(move || {
-            db.config()
-                .map_err(|_| ApiError::bad("读取或校验配置失败，继续使用已有配置"))
+            db.config().map_err(|err| {
+                let public = ApiError::bad("读取或校验配置失败，继续使用已有配置");
+                match err.downcast::<rusqlite::Error>() {
+                    Ok(sqlite) => crate::database::sqlite_error(*sqlite).for_client(public),
+                    Err(err) => public.with_log(UpstreamLog::capture(err.as_ref())),
+                }
+            })
         }))
         .await
-        .map_err(|_| ApiError::upstream("重载任务失败"))?
+        .map_err(|err| {
+            tracing::debug!(
+                canceled = err.is_cancelled(),
+                panicked = err.is_panic(),
+                "Account reload worker failed"
+            );
+            ApiError::upstream("重载任务失败").with_log(UpstreamLog::capture(&err))
+        })?
         .and_then(|cfg| accounts.reload(cfg));
         if result.is_err() {
             accounts.reload_error();
         }
         result
+    }
+
+    async fn notify_webhook(&self, event: &Value) {
+        let started = Instant::now();
+        if let Err(error) = self.notify(&self.config.accounts.webhook_url, event).await {
+            let detail = error.detail();
+            tracing::warn!(
+                platform = event["source"].as_str(),
+                event = event["event"].as_str(),
+                operation = "webhook",
+                status = error.status.as_u16(),
+                upstream_status = detail.http_status(),
+                error = detail.error.as_deref(),
+                upstream_response = detail.response.as_deref(),
+                incomplete = detail.incomplete.then_some(true),
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "Account notification failed"
+            );
+        }
     }
 
     // 只发送平台与状态，不接收响应中的新凭据。授权服务负责更新本地配置。
@@ -333,37 +385,63 @@ impl AppState {
         tracing::debug!(
             platform = event["source"].as_str(),
             event = event["event"].as_str(),
-            status = result.as_ref().ok().map(|r| r.status().as_u16()),
+            upstream_status = result.as_ref().ok().map(|r| r.status().as_u16()),
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             success,
             "Account notification"
         );
-        if let Ok(response) = result {
-            upstream::debug_unread(
-                response,
-                reqwest::Method::POST,
-                Kind::Notification,
-                self.config.server.max_response_bytes,
-                started,
-            );
-        }
-        if success {
+        let failed = || ApiError::upstream("账号服务未接受通知");
+        let response = result.map_err(|e| failed().with_log(UpstreamLog::network(&e)))?;
+        if response.status().is_success() {
             Ok(())
         } else {
-            Err(ApiError::upstream("账号服务未接受通知"))
+            Err(failed().with_log(upstream::failure(response).await))
         }
     }
 
     async fn account_job(&self, source: Source, manual: Option<Job>) -> Result<()> {
+        let mut task = AccountTask::new(manual.as_ref());
+        let automatic = manual.is_none();
+        let action = task.operation;
+        let result = self.run_account_job(source, manual, &mut task).await;
+        if automatic {
+            if let Err(error) = &result {
+                task.failed(source, automatic, error);
+            }
+        } else {
+            RequestFields {
+                platform: Some(source.as_str()),
+                action: Some(action),
+                phase: result.is_err().then_some(task.phase),
+                ..Default::default()
+            }
+            .record();
+        }
+        result
+    }
+
+    async fn run_account_job(
+        &self,
+        source: Source,
+        manual: Option<Job>,
+        task: &mut AccountTask,
+    ) -> Result<()> {
         let accounts = &self.providers.accounts;
         let selected = accounts.for_management(source)?;
+        task.mode = Some(selected.mode);
         if !selected.config.enabled(source) {
             return Err(ApiError::bad("平台未启用"));
         }
         let automatic = manual.is_none();
+        task.phase = "acquire";
         let _gate = match selected.gate.try_acquire() {
             Ok(permit) => permit,
             Err(_) if automatic => return Ok(()),
-            Err(_) => return Err(ApiError::new(StatusCode::CONFLICT, "此账号正在检查或续期")),
+            Err(err) => {
+                return Err(
+                    ApiError::new(StatusCode::CONFLICT, "此账号正在检查或续期").caused_by(&err)
+                );
+            }
         };
         if automatic && self.logins.pending(source) {
             return Ok(());
@@ -372,6 +450,12 @@ impl AppState {
         let Some(job) = manual.or_else(|| accounts.scheduled_job(&selected)) else {
             return Ok(());
         };
+        task.operation = match job {
+            Job::Check => "check",
+            Job::Renew if selected.mode == Mode::Web => "refresh",
+            Job::Renew => "renew",
+        };
+        task.phase = "validate";
         if selected.paused {
             return Err(ApiError::bad("账号已暂停"));
         }
@@ -385,25 +469,22 @@ impl AppState {
                 .as_ref()
                 .ok_or_else(|| ApiError::bad("请先扫码登录"))?;
             let result = async {
+                task.phase = "sdk";
                 let login = tokio::time::timeout(Duration::from_secs(25), current.refresh())
                     .await
-                    .map_err(|_| ApiError::timeout())??;
+                    .map_err(|err| ApiError::timeout().caused_by(&err))??;
+                task.phase = "save_login";
                 self.save_login(&selected, Some(login), LoginChange::Refreshed)
                     .await
             }
             .await;
             if let Err(error) = &result {
-                accounts.refresh_failed(&selected, error.account_issue, automatic);
+                task.refresh = accounts.refresh_failed(&selected, error.account_issue, automatic);
             }
             tracing::debug!(
                 platform = source.as_str(),
                 automatic,
                 success = result.is_ok(),
-                local_reason = result
-                    .as_ref()
-                    .err()
-                    .map(crate::logging::error_reason)
-                    .as_deref(),
                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 "Account refresh"
             );
@@ -413,7 +494,9 @@ impl AppState {
                 return Err(ApiError::bad("未配置授权续期服务"));
             }
             let event = accounts.renewal(&selected)?;
+            task.phase = "notify";
             self.notify(&settings.renew_url, &event).await?;
+            task.phase = "reload";
             let changed = self.reload_accounts().await?;
             tracing::debug!(
                 platform = source.as_str(),
@@ -431,10 +514,9 @@ impl AppState {
             {
                 return Err(ApiError::bad("此账号不支持登录检查"));
             }
-            let _permit = self
-                .permits
-                .try_acquire()
-                .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "服务繁忙"))?;
+            let _permit = self.permits.try_acquire().map_err(|err| {
+                ApiError::new(StatusCode::TOO_MANY_REQUESTS, "服务繁忙").caused_by(&err)
+            })?;
             let mut details = crate::logging::CheckDetails::default();
             let (result, updated) = tokio::time::timeout(
                 Duration::from_secs(self.config.server.timeout_secs),
@@ -450,26 +532,14 @@ impl AppState {
                 },
             )
             .await
-            .unwrap_or_else(|_| {
-                details.reason = Some("timeout");
+            .unwrap_or_else(|err| {
+                details.upstream = UpstreamLog::capture(&err);
                 (Outcome::TemporaryFailure, None)
             });
-            let retry_after_secs = details.retry_after_secs.filter(|_| settings.check_secs > 0);
-            tracing::debug!(
-                platform = source.as_str(),
-                automatic,
-                result = json!(result).as_str(),
-                local_reason = details.reason,
-                upstream_status = details.upstream_status,
-                code = details.code,
-                request_code = details.request_code,
-                request_subcode = details.request_subcode,
-                uin_matches = details.uin_matches,
-                retry_after_secs,
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-                "Account check"
-            );
+            details.retry_after_secs = details.retry_after_secs.filter(|_| settings.check_secs > 0);
+            details.record(source, automatic, result, started);
             if let Some(new) = updated {
+                task.phase = "save_login";
                 let saved = self
                     .save_login(
                         &selected,
@@ -482,7 +552,7 @@ impl AppState {
                 }
                 return saved;
             }
-            accounts.finish_check(&selected, result, retry_after_secs);
+            accounts.finish_check(&selected, result, details.retry_after_secs);
         }
         Ok(())
     }

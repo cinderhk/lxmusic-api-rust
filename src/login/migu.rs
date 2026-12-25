@@ -6,10 +6,11 @@ use crate::{
     database::Database,
     error::{ApiError, Result},
     logging::{
-        CheckDetails,
+        CheckDetails, UpstreamLog,
         upstream::{self, Kind, ReadError},
     },
     model::Source,
+    providers::UpstreamJson,
 };
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header::HeaderValue};
 use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey, rand_core::OsRng};
@@ -41,23 +42,23 @@ fn invalid() -> ApiError {
 
 fn network(err: reqwest::Error) -> ApiError {
     // The one-use authorization URL and the response can contain private data.
-    if err.is_timeout() {
+    let public = if err.is_timeout() {
         ApiError::timeout()
     } else {
         ApiError::upstream("无法连接咪咕登录服务，请稍后再试")
-    }
+    };
+    public.with_log(UpstreamLog::network(&err))
 }
 
-async fn post_json(request: RequestBuilder) -> Result<Value> {
+async fn post_json(request: RequestBuilder) -> Result<UpstreamJson> {
     let started = Instant::now();
     let response = request.send().await.map_err(network)?;
     json(response, Method::POST, started).await
 }
 
-async fn json(mut response: Response, method: Method, started: Instant) -> Result<Value> {
+async fn json(mut response: Response, method: Method, started: Instant) -> Result<UpstreamJson> {
     let status = response.status();
     if !status.is_success() {
-        upstream::debug_unread(response, method, Kind::Login, RESPONSE_LIMIT, started);
         return Err(if status == StatusCode::TOO_MANY_REQUESTS {
             ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -65,7 +66,8 @@ async fn json(mut response: Response, method: Method, started: Instant) -> Resul
             )
         } else {
             invalid()
-        });
+        }
+        .with_log(upstream::failure(response).await));
     }
     let mut bytes = Vec::new();
     upstream::read_body(
@@ -78,10 +80,22 @@ async fn json(mut response: Response, method: Method, started: Instant) -> Resul
     )
     .await
     .map_err(|error| match error {
-        ReadError::Network(err) => network(err),
-        ReadError::Limit => invalid(),
+        ReadError::Network(err) => {
+            let error = network(err);
+            let detail = UpstreamLog {
+                status: Some(status),
+                incomplete: true,
+                ..error.detail()
+            };
+            error.with_log(detail)
+        }
+        ReadError::Limit => invalid().with_log(UpstreamLog {
+            incomplete: true,
+            ..UpstreamLog::http(status)
+        }),
     })?;
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    UpstreamJson::parse(upstream::HttpBody { status, bytes })
+        .map_err(|err| err.for_client(invalid()))
 }
 
 fn status(reply: &Value) -> Option<u64> {
@@ -89,12 +103,19 @@ fn status(reply: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
 }
 
+fn reply_log(reply: &UpstreamJson) -> UpstreamLog {
+    UpstreamLog {
+        code: UpstreamLog::code_value(&reply["status"]),
+        ..reply.detail()
+    }
+}
+
 async fn installation_id(db: &Database) -> Result<String> {
     let id = db
         .device(Source::Mg, || Ok(uuid::Uuid::now_v7().simple().to_string()))
         .await?;
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(super::storage_error(()));
+        return Err(crate::database::storage_unavailable());
     }
     Ok(id)
 }
@@ -102,20 +123,21 @@ async fn installation_id(db: &Database) -> Result<String> {
 async fn encrypt_number(client: &Client, phone: &str) -> Result<String> {
     let reply = post_json(client.post(KEY)).await?;
     if status(&reply) != Some(2000) {
-        return Err(invalid());
+        return Err(invalid().with_log(reply_log(&reply)));
     }
     let component = |name: &str| {
         let text = reply["result"][name]
             .as_str()
             .filter(|s| s.len() <= 1026)
-            .ok_or_else(invalid)?;
-        BigUint::parse_bytes(text.as_bytes(), 16).ok_or_else(invalid)
+            .ok_or_else(|| invalid().with_log(reply_log(&reply)))?;
+        BigUint::parse_bytes(text.as_bytes(), 16)
+            .ok_or_else(|| invalid().with_log(reply_log(&reply)))
     };
     let key = RsaPublicKey::new(component("modulus")?, component("publicExponent")?)
-        .map_err(|_| invalid())?;
+        .map_err(|err| invalid().caused_by(&err))?;
     let encrypted = key
         .encrypt(&mut OsRng, Pkcs1v15Encrypt, phone.as_bytes())
-        .map_err(|_| invalid())?;
+        .map_err(|err| invalid().caused_by(&err))?;
     Ok(hex::encode(encrypted))
 }
 
@@ -145,12 +167,13 @@ impl Pending {
         if status(&reply) != Some(2000) {
             return Err(ApiError::upstream(
                 "咪咕未受理登录，请确认本人号码支持中国移动 SIM 登录，稍后再试",
-            ));
+            )
+            .with_log(reply_log(&reply)));
         }
         let request_id = reply["result"]["sim_sessionid"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 1024)
-            .ok_or_else(invalid)?
+            .ok_or_else(|| invalid().with_log(reply_log(&reply)))?
             .to_owned();
         Ok(Self { client, request_id })
     }
@@ -166,15 +189,16 @@ impl Pending {
             Some(4071) => return Ok(None),
             Some(2000) => {}
             _ => {
-                return Err(ApiError::upstream(
-                    "咪咕未确认登录，可能已取消或超时。原账号已保留",
-                ));
+                return Err(
+                    ApiError::upstream("咪咕未确认登录，可能已取消或超时。原账号已保留")
+                        .with_log(reply_log(&reply)),
+                );
             }
         }
         let ticket = reply["result"]["token"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 4096)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid().with_log(reply_log(&reply)))?;
         let started = Instant::now();
         let response = self
             .client
@@ -193,13 +217,14 @@ impl Pending {
             .cookies()
             .find(|c| c.name() == "pacmtoken")
             .map(|c| c.value().to_owned());
-        upstream::debug_unread(response, Method::GET, Kind::Login, RESPONSE_LIMIT, started);
         if !status.is_success() {
-            return Err(invalid());
+            return Err(invalid().with_log(upstream::failure(response).await));
         }
-        let account = Account {
-            music_session: music_session.ok_or_else(invalid)?,
+        let Some(music_session) = music_session else {
+            return Err(invalid().with_log(upstream::failure(response).await));
         };
+        upstream::debug_unread(response, Method::GET, started);
+        let account = Account { music_session };
         // Do not use the passport cookie jar to validate the new music login.
         let verifier = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -209,18 +234,10 @@ impl Pending {
         let mut details = CheckDetails::default();
         match account.check(&verifier, &mut details).await {
             (Outcome::Valid, updated) => Ok(Some(updated.unwrap_or(account))),
-            _ => {
-                tracing::debug!(
-                    platform = "mg",
-                    upstream_status = details.upstream_status,
-                    code = details.code,
-                    local_reason = details.reason,
-                    "SIM login verification failed"
-                );
-                Err(ApiError::upstream(
-                    "手机已确认，咪咕音乐未能验证登录，原账号已保留",
-                ))
-            }
+            _ => Err(
+                ApiError::upstream("手机已确认，咪咕音乐未能验证登录，原账号已保留")
+                    .with_log(details.upstream),
+            ),
         }
     }
 }
@@ -235,7 +252,7 @@ impl Account {
         {
             return Err(invalid());
         }
-        let mut value = HeaderValue::from_str(raw).map_err(|_| invalid())?;
+        let mut value = HeaderValue::from_str(raw).map_err(|err| invalid().caused_by(&err))?;
         value.set_sensitive(true);
         Ok(value)
     }
@@ -253,26 +270,24 @@ impl Account {
         client: &Client,
         details: &mut CheckDetails,
     ) -> (Outcome, Option<Self>) {
-        let Ok(value) = self.header() else {
-            details.reason = Some("invalid_session_header");
-            return (Outcome::Unknown, None);
+        let value = match self.header() {
+            Ok(value) => value,
+            Err(err) => {
+                details.upstream = err.detail();
+                return (Outcome::Unknown, None);
+            }
         };
         let started = Instant::now();
         let res = match client.get(CHECK).header("pacmtoken", value).send().await {
             Ok(res) => res,
             Err(err) => {
-                details.reason = Some(if err.is_timeout() {
-                    "timeout"
-                } else {
-                    "network_error"
-                });
+                details.upstream = UpstreamLog::network(&err);
                 return (Outcome::TemporaryFailure, None);
             }
         };
-        details.upstream_status = Some(res.status().as_u16());
+        details.upstream.status = Some(res.status());
         if res.status() == StatusCode::UNAUTHORIZED {
-            upstream::debug_unread(res, Method::GET, Kind::Login, RESPONSE_LIMIT, started);
-            details.reason = Some("login_expired");
+            details.upstream = upstream::failure(res).await;
             return (Outcome::Expired, None);
         }
         let replacement = res
@@ -285,18 +300,24 @@ impl Account {
                     .find(|c| c.name() == "pacmtoken")
                     .map(|c| c.value().to_owned())
             });
-        let Ok(data) = json(res, Method::GET, started).await else {
-            details.reason = Some("invalid_response");
-            return (Outcome::TemporaryFailure, None);
+        let data = match json(res, Method::GET, started).await {
+            Ok(data) => data,
+            Err(err) => {
+                details.upstream = UpstreamLog {
+                    status: details.upstream.status,
+                    ..err.detail()
+                };
+                return (Outcome::TemporaryFailure, None);
+            }
         };
         let code = data.get("returnCode").or_else(|| data.get("code"));
+        details.upstream.code = code.and_then(UpstreamLog::code_value);
         let code = code.and_then(|v| {
             v.as_str()
                 .map(str::to_owned)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
         });
-        details.code = code.as_deref().and_then(|s| s.parse().ok());
-        match code.as_deref() {
+        let result = match code.as_deref() {
             Some("000000" | "0000" | "0") if data["success"] != false => {
                 let updated = replacement
                     .filter(|v| v != &self.music_session)
@@ -306,10 +327,14 @@ impl Account {
             }
             Some("850001" | "850005") => (Outcome::Expired, None),
             Some("850002" | "850003") => (Outcome::TemporaryFailure, None),
-            _ => {
-                details.reason = Some("unrecognized_account_response");
-                (Outcome::Unknown, None)
-            }
+            _ => (Outcome::Unknown, None),
+        };
+        if result.0 != Outcome::Valid {
+            details.upstream = UpstreamLog {
+                code: details.upstream.code.take(),
+                ..data.detail()
+            };
         }
+        result
     }
 }

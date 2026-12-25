@@ -32,7 +32,7 @@ pub(crate) fn verify(req: &Request, body: &[u8], keys: &[String]) -> Option<Proo
         single_header(headers, name).or_else(|| {
             tracing::debug!(
                 field = name,
-                reason = "missing_or_invalid_header",
+                header_present = headers.contains_key(name),
                 "Signature rejected"
             );
             None
@@ -40,28 +40,36 @@ pub(crate) fn verify(req: &Request, body: &[u8], keys: &[String]) -> Option<Proo
     };
     let time = field("x-lx-timestamp")?;
     let Some(timestamp) = time.parse::<u64>().ok().filter(|t| time == t.to_string()) else {
-        tracing::debug!(reason = "invalid_timestamp", "Signature rejected");
+        tracing::debug!(
+            field = "x-lx-timestamp",
+            bytes = time.len(),
+            "Signature rejected"
+        );
         return None;
     };
     let skew_secs = timestamp.abs_diff(epoch());
     if skew_secs > WINDOW {
-        tracing::debug!(
-            reason = "clock_skew",
-            skew_secs,
-            window_secs = WINDOW,
-            "Signature rejected"
-        );
+        tracing::debug!(skew_secs, window_secs = WINDOW, "Signature rejected");
         return None;
     }
     let random = field("x-lx-nonce")?;
     let mut nonce = [0; 16];
     if hex::decode_to_slice(random, &mut nonce).is_err() {
-        tracing::debug!(reason = "invalid_nonce", "Signature rejected");
+        tracing::debug!(
+            field = "x-lx-nonce",
+            bytes = random.len(),
+            "Signature rejected"
+        );
         return None;
     }
     let mut tag = [0; 32];
-    if hex::decode_to_slice(field("x-lx-signature")?, &mut tag).is_err() {
-        tracing::debug!(reason = "invalid_format", "Signature rejected");
+    let signature = field("x-lx-signature")?;
+    if hex::decode_to_slice(signature, &mut tag).is_err() {
+        tracing::debug!(
+            field = "x-lx-signature",
+            bytes = signature.len(),
+            "Signature rejected"
+        );
         return None;
     }
     let target = req.uri().path_and_query()?.as_str();
@@ -72,12 +80,7 @@ pub(crate) fn verify(req: &Request, body: &[u8], keys: &[String]) -> Option<Proo
         hmac::verify(&key, message.as_bytes(), &tag).is_ok()
     });
     if !valid {
-        let reason = if keys.is_empty() {
-            "no_signing_keys"
-        } else {
-            "signature_mismatch"
-        };
-        tracing::debug!(reason, "Signature rejected");
+        tracing::debug!(valid, signing_keys = keys.len(), "Signature rejected");
     }
     Some(Proof {
         valid,
@@ -91,7 +94,12 @@ impl Proof {
     // and survives a restart, even for a client clock ahead of the server.
     pub fn claim(&self, db: &Connection, now: u64) -> rusqlite::Result<bool> {
         if !self.valid || now.abs_diff(self.timestamp) > WINDOW {
-            tracing::debug!(reason = "invalid_or_expired_at_claim", "Signature rejected");
+            tracing::debug!(
+                valid = self.valid,
+                skew_secs = now.abs_diff(self.timestamp),
+                window_secs = WINDOW,
+                "Signature rejected"
+            );
             return Ok(false);
         }
         db.execute("DELETE FROM api_nonces WHERE expires_at < ?1", [now])?;
@@ -100,7 +108,7 @@ impl Proof {
             params![self.nonce, self.timestamp + WINDOW],
         )? == 1;
         if !inserted {
-            tracing::debug!(reason = "nonce_reused", "Signature rejected");
+            tracing::debug!(nonce_inserted = inserted, "Signature rejected");
         }
         Ok(inserted)
     }

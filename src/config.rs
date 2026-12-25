@@ -402,8 +402,11 @@ impl Config {
         if !self.wy.music_u.is_empty() && self.wy.music_u.trim().is_empty() {
             return Err("wy.music_u cannot contain only whitespace".into());
         }
-        if !matches!(self.server.log_level.as_str(), "error" | "info" | "debug") {
-            return Err("server.log_level must be error, info or debug".into());
+        if !matches!(
+            self.server.log_level.as_str(),
+            "error" | "warn" | "info" | "debug"
+        ) {
+            return Err("server.log_level must be error, warn, info or debug".into());
         }
         if !(1..=65536).contains(&self.server.log_queue_capacity) {
             return Err("server.log_queue_capacity must be in 1..=65536".into());

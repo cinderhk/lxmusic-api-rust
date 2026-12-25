@@ -44,6 +44,16 @@ pub(crate) enum Mode {
     Lx,
 }
 
+// Captured under the account lock so a later login cannot change the warning.
+pub(crate) struct RefreshFailure {
+    pub event: &'static str,
+    pub state: Outcome,
+    pub expires_at: u64,
+    pub attempts: u32,
+    pub next_renew: Option<u64>,
+    pub retry_after_secs: Option<u64>,
+}
+
 pub(crate) enum Job {
     Check,
     Renew,
@@ -534,9 +544,14 @@ impl Accounts {
             qishui: saved.qishui,
             ..(*inner.config).clone()
         };
-        new.validate()
-            .map_err(|_| ApiError::bad("读取或校验配置失败，继续使用已有配置"))?;
-        inner.reload_failed = false;
+        new.validate().map_err(|err| {
+            ApiError::bad("读取或校验配置失败，继续使用已有配置")
+                .with_log(crate::logging::UpstreamLog::text(&err))
+        })?;
+        if inner.reload_failed {
+            tracing::info!("Account reload recovered");
+            inner.reload_failed = false;
+        }
         Ok(Self::apply_platforms(&mut inner, new))
     }
 
@@ -582,7 +597,6 @@ impl Accounts {
         let mut inner = self.0.lock().unwrap();
         if !inner.reload_failed {
             inner.send(json!({"event":"reload_failed","time":epoch()}));
-            tracing::error!("Account reload failed, keeping the previous configuration");
         }
         inner.reload_failed = true;
     }
@@ -664,14 +678,19 @@ impl Accounts {
             && entry.status != Outcome::VerificationRequired
     }
 
-    pub fn refresh_failed(&self, selected: &Selection, issue: Option<Outcome>, automatic: bool) {
+    pub fn refresh_failed(
+        &self,
+        selected: &Selection,
+        issue: Option<Outcome>,
+        automatic: bool,
+    ) -> Option<RefreshFailure> {
         let mut inner = self.0.lock().unwrap();
         let entry = inner.entries.get_mut(&selected.source).unwrap();
         if !Arc::ptr_eq(&entry.gate, &selected.gate)
             || entry.paused
             || entry.status == Outcome::VerificationRequired
         {
-            return;
+            return None;
         }
         let now = epoch();
         let event = match issue {
@@ -694,10 +713,20 @@ impl Accounts {
                     "refresh_retry"
                 }
             }
-            _ => return,
+            _ => return None,
+        };
+        let next_renew = (event == "refresh_retry").then_some(entry.next_renew);
+        let failure = RefreshFailure {
+            event,
+            state: entry.status,
+            expires_at: entry.expires_at,
+            attempts: entry.renew_attempts,
+            next_renew,
+            retry_after_secs: next_renew.map(|t| t.saturating_sub(now)),
         };
         let notice = entry.notice(selected.source, event);
         inner.send(notice);
+        Some(failure)
     }
 
     pub fn renewal(&self, selection: &Selection) -> Result<Value> {

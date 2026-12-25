@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     error::{ApiError, Result},
     kwm,
+    logging::{RequestFields, UpstreamLog, upstream},
 };
 use axum::{
     body::{Body, Bytes},
@@ -76,10 +77,10 @@ impl MediaService {
         })
     }
     pub async fn register_kuwo(&self, url: &str, ekey: &str, format: &str) -> Result<String> {
-        tracing::debug!(platform = "kw", url = %crate::logging::url(url), format, "Encrypted audio registered");
+        tracing::debug!(platform = "kw", url = %crate::logging::origin(url), format, "Encrypted audio registered");
         let key = kwm::derive_key(ekey)?;
-        let parsed =
-            reqwest::Url::parse(url).map_err(|_| ApiError::upstream("酷我音频地址无效"))?;
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|err| ApiError::upstream("酷我音频地址无效").caused_by(&err))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(ApiError::upstream("酷我音频协议无效"));
         }
@@ -98,10 +99,10 @@ impl MediaService {
         .await
     }
     pub async fn register_qishui(&self, url: &str, spade: &str) -> Result<String> {
-        tracing::debug!(platform = "qishui", url = %crate::logging::url(url), "Encrypted audio registered");
+        tracing::debug!(platform = "qishui", url = %crate::logging::origin(url), "Encrypted audio registered");
         let key = crate::cenc::spade_key(spade)?;
-        let parsed =
-            reqwest::Url::parse(url).map_err(|_| ApiError::upstream("汽水音频地址无效"))?;
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|err| ApiError::upstream("汽水音频地址无效").caused_by(&err))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(ApiError::upstream("汽水音频协议无效"));
         }
@@ -114,7 +115,9 @@ impl MediaService {
     }
     async fn register_ticket(&self, ticket: Ticket) -> Result<String> {
         let mut random = [0; 24];
-        getrandom::getrandom(&mut random).map_err(|_| ApiError::upstream("无法生成播放令牌"))?;
+        getrandom::getrandom(&mut random).map_err(|err| {
+            ApiError::upstream("无法生成播放令牌").with_log(UpstreamLog::text(&err.to_string()))
+        })?;
         let token = hex::encode(random);
         self.tickets.insert(token.clone(), Arc::new(ticket)).await;
         // Players issue HEAD and repeated Range requests without custom headers.
@@ -126,13 +129,19 @@ impl MediaService {
             self.config.server.public_url.trim_end_matches('/')
         ))
     }
-    async fn load(&self, token: &str, ticket: Arc<Ticket>) -> Result<Bytes> {
+    async fn load(
+        &self,
+        token: &str,
+        ticket: Arc<Ticket>,
+        cache: &mut &'static str,
+    ) -> Result<Bytes> {
         if let Some(bytes) = self.data.get(token).await {
-            tracing::debug!(cache = "hit", bytes = bytes.len(), "Audio cache");
+            *cache = "hit";
             return Ok(bytes);
         }
         self.data
             .try_get_with_by_ref(token, async {
+                *cache = "miss";
                 let qishui = matches!(ticket.key, MediaKey::Qishui(_));
                 tracing::debug!(
                     cache = "miss",
@@ -140,13 +149,27 @@ impl MediaService {
                     platform = if qishui { "qishui" } else { "kw" },
                     "Audio cache"
                 );
-                let permit = self.downloads.clone().try_acquire_owned().map_err(|_| {
-                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "音频解密队列已满")
+                let permit = self.downloads.clone().try_acquire_owned().map_err(|err| {
+                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "音频解密队列已满").caused_by(&err)
                 })?;
                 let limit = self.config.media.max_file_bytes;
-                let data =
-                    crate::logging::upstream::fetch_media(self.client.get(&ticket.url), limit)
-                        .await?;
+                let response = upstream::fetch_response(
+                    self.client.get(&ticket.url),
+                    limit,
+                    upstream::Kind::Media,
+                )
+                .await?;
+                let status = response.status;
+                let data = response.bytes;
+                // A CDN can send an error document with HTTP 200. Keep only
+                // that document on failure, never bytes from an audio stream.
+                let document = data
+                    .iter()
+                    .take(256)
+                    .copied()
+                    .find(|b| !b.is_ascii_whitespace());
+                let diagnostic = matches!(document, Some(b'{' | b'[' | b'<'))
+                    .then(|| UpstreamLog::http(status).with_response(&data));
                 let started = Instant::now();
                 tracing::debug!(
                     bytes = data.len(),
@@ -161,7 +184,20 @@ impl MediaService {
                     }),
                 )
                 .await
-                .map_err(|_| ApiError::upstream("音频解密任务失败"))??;
+                .map_err(|err| {
+                    ApiError::upstream("音频解密任务失败")
+                        .caused_by(&err)
+                        .with_http_status(status)
+                })?
+                .map_err(|err| {
+                    let mut detail = err.detail();
+                    detail.status = Some(status);
+                    if let Some(document) = diagnostic {
+                        detail.response = document.response;
+                        detail.incomplete |= document.incomplete;
+                    }
+                    err.with_log(detail)
+                })?;
                 tracing::debug!(
                     bytes = data.len(),
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -188,28 +224,43 @@ pub(crate) async fn serve(
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let reject = |reason: &'static str| {
-        tracing::debug!(reason, "Media request rejected");
+    let Query(proof) = proof.map_err(|err| {
+        RequestFields::rejected("query", err.status());
         crate::signature::denied()
-    };
-    let Query(proof) = proof.map_err(|_| reject("invalid_query"))?;
+    })?;
     let service = &state.providers.media;
     let mut tag = [0; 32];
     let path = format!("/media/{token}?expires={}", proof.expires);
-    if proof.expires <= crate::providers::epoch() {
-        return Err(reject("expired"));
+    let now = crate::providers::epoch();
+    if proof.expires <= now {
+        tracing::debug!(expires_at = proof.expires, now, "Media request rejected");
+        return Err(crate::signature::denied());
     }
     if hex::decode_to_slice(&proof.signature, &mut tag).is_err()
         || hmac::verify(&service.signing_key, path.as_bytes(), &tag).is_err()
     {
-        return Err(reject("invalid_signature"));
+        tracing::debug!(field = "signature", "Media request rejected");
+        return Err(crate::signature::denied());
     }
     let ticket = service.tickets.get(&token).await.ok_or_else(|| {
-        tracing::debug!(reason = "ticket_not_found", "Media request rejected");
+        tracing::debug!(ticket_present = false, "Media request rejected");
         ApiError::missing("播放地址已过期，请重新取链")
     })?;
     let content_type = ticket.content_type;
-    let data = service.load(&token, ticket).await?;
+    let platform = if matches!(ticket.key, MediaKey::Qishui(_)) {
+        "qishui"
+    } else {
+        "kw"
+    };
+    let mut cache = "shared";
+    let data = service.load(&token, ticket, &mut cache).await;
+    RequestFields {
+        platform: Some(platform),
+        cache: Some(cache),
+        ..Default::default()
+    }
+    .record();
+    let data = data?;
     let len = data.len();
     let requested = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let (start, end, status) = match requested {
@@ -217,11 +268,7 @@ pub(crate) async fn serve(
         Some(value) => match parse_range(value, len) {
             Some((start, end)) => (start, end, StatusCode::PARTIAL_CONTENT),
             None => {
-                tracing::debug!(
-                    reason = "unsatisfiable_range",
-                    bytes = len,
-                    "Media request rejected"
-                );
+                tracing::debug!(field = "range", bytes = len, "Media request rejected");
                 return Ok((
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     [(header::CONTENT_RANGE, format!("bytes */{len}"))],
@@ -246,7 +293,7 @@ pub(crate) async fn serve(
         } else {
             Body::from(data.slice(start..start + count))
         })
-        .map_err(|_| ApiError::upstream("生成音频响应失败"))
+        .map_err(|err| ApiError::upstream("生成音频响应失败").caused_by(&err))
 }
 pub(crate) fn parse_range(value: &str, len: usize) -> Option<(usize, usize)> {
     if len == 0 {

@@ -5,8 +5,9 @@ use crate::{
     config::Qishui,
     database::Database,
     error::{ApiError, Result},
-    logging::upstream::{self, Kind},
+    logging::{UpstreamLog, upstream},
     model::Source,
+    providers::UpstreamJson,
 };
 use reqwest::{
     Client, StatusCode, Url,
@@ -37,7 +38,8 @@ impl Device {
         db.device(Source::Qishui, || {
             let generate = |base: u64| -> Result<String> {
                 let mut raw = [0; 8];
-                getrandom::getrandom(&mut raw).map_err(service_error)?;
+                getrandom::getrandom(&mut raw)
+                    .map_err(|err| service_error().with_log(UpstreamLog::text(&err.to_string())))?;
                 Ok((base + u64::from_le_bytes(raw) % (9 * base)).to_string())
             };
             let device = Self {
@@ -107,17 +109,18 @@ fn number(v: &Value) -> Option<i64> {
 }
 
 fn network(err: ApiError) -> ApiError {
-    if err.upstream_status == Some(StatusCode::TOO_MANY_REQUESTS) {
+    let public = if err.detail().status == Some(StatusCode::TOO_MANY_REQUESTS) {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "汽水请求过于频繁，请稍后重试",
         )
     } else {
-        service_error(err)
-    }
+        service_error()
+    };
+    err.for_client(public)
 }
 
-fn check_response(reply: &Value) -> Result<()> {
+fn check_response(reply: &UpstreamJson) -> Result<()> {
     let code = number(&reply["data"]["error_code"]).or_else(|| number(&reply["error_code"]));
     match code {
         Some(4031) => Err(ApiError::upstream(
@@ -133,6 +136,13 @@ fn check_response(reply: &Value) -> Result<()> {
         Some(0) | None if reply["message"] != "error" => Ok(()),
         _ => Err(ApiError::upstream("汽水未接受本次登录，请稍后重试")),
     }
+    .map_err(|err| {
+        err.with_log(UpstreamLog {
+            code: UpstreamLog::code_value(&reply["data"]["error_code"])
+                .or_else(|| UpstreamLog::code_value(&reply["error_code"])),
+            ..reply.detail()
+        })
+    })
 }
 
 impl Session {
@@ -150,7 +160,7 @@ impl Session {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
-            .map_err(service_error)?;
+            .map_err(|err| service_error().caused_by(&err))?;
         let mut session = Self {
             device,
             client,
@@ -163,21 +173,21 @@ impl Session {
         session.token = data["token"]
             .as_str()
             .filter(|t| !t.is_empty() && t.len() <= 2048)
-            .ok_or_else(|| ApiError::upstream("汽水未返回扫码票据"))?
+            .ok_or_else(|| reply.attach(ApiError::upstream("汽水未返回扫码票据")))?
             .to_owned();
         let link = data["qrcode_index_url"].as_str().unwrap_or_default();
-        let url = Url::parse(link).map_err(service_error)?;
+        let url = Url::parse(link).map_err(|err| reply.attach(service_error().caused_by(&err)))?;
         if !official(&url)
             || !url
                 .query_pairs()
                 .any(|(k, v)| k == "token" && v == session.token)
         {
-            return Err(ApiError::upstream("汽水返回的二维码地址与本次登录不匹配"));
+            return Err(reply.attach(ApiError::upstream("汽水返回的二维码地址与本次登录不匹配")));
         }
         Ok((session, link.into()))
     }
 
-    async fn request(&self) -> Result<Value> {
+    async fn request(&self) -> Result<UpstreamJson> {
         let mut form = vec![
             ("next", API),
             ("need_logo", "false"),
@@ -193,7 +203,8 @@ impl Session {
                 ("is_new_login", "1"),
                 ("token", self.token.as_str()),
             ]);
-            let body = serde_urlencoded::to_string(&form).map_err(service_error)?;
+            let body = serde_urlencoded::to_string(&form)
+                .map_err(|err| service_error().caused_by(&err))?;
             self.client
                 .post(format!("{API}/passport/web/check_qrconnect/"))
                 .header("Content-Type", "application/x-www-form-urlencoded")
@@ -229,15 +240,19 @@ impl Session {
                 ("iid", &device.install_id),
             ])
             .header("Accept", "application/json");
-        let bytes = upstream::fetch_login(req, 256 * 1024)
+        let response = upstream::fetch_response(req, 256 * 1024, upstream::Kind::Login)
             .await
             .map_err(network)?;
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::upstream("汽水登录响应格式异常"))
+        UpstreamJson::parse(response)
+            .map_err(|err| err.for_client(ApiError::upstream("汽水登录响应格式异常")))
     }
 
     pub(super) async fn poll(&mut self) -> Result<Progress> {
         let reply = match self.request().await {
-            Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS => return Ok(Progress::SlowDown),
+            Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS => {
+                e.detail().warn("qishui", "poll");
+                return Ok(Progress::SlowDown);
+            }
             result => result?,
         };
         let data = &reply["data"];
@@ -246,6 +261,7 @@ impl Session {
         }
         if let Err(e) = check_response(&reply) {
             return if e.status == StatusCode::TOO_MANY_REQUESTS {
+                e.detail().warn("qishui", "poll");
                 Ok(Progress::SlowDown)
             } else {
                 Err(e)
@@ -258,33 +274,41 @@ impl Session {
             (Some("new" | "waiting"), _) | (_, Some(0 | 1)) => return Ok(Progress::Waiting),
             (Some("confirmed" | "success"), _) | (_, Some(3)) => {}
             _ if data["logged_in"] == true => {}
-            _ => return Err(ApiError::upstream("汽水未确认当前扫码状态，请重新扫码")),
+            _ => return Err(reply.attach(ApiError::upstream("汽水未确认当前扫码状态，请重新扫码"))),
         }
         // Complete at most one same-service redirect. Never pass the jar to another host.
         if let Some(raw) = data["redirect_url"].as_str().filter(|v| !v.is_empty()) {
-            let url = Url::parse(raw).map_err(service_error)?;
+            let url =
+                Url::parse(raw).map_err(|err| reply.attach(service_error().caused_by(&err)))?;
             if !official(&url) || url.host_str() != Some("api.qishui.com") {
-                return Err(ApiError::upstream("汽水登录回调地址无效"));
+                return Err(reply.attach(ApiError::upstream("汽水登录回调地址无效")));
             }
             let started = Instant::now();
-            let res = self.client.get(url).send().await.map_err(service_error)?;
+            let res = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| service_error().with_log(UpstreamLog::network(&e)))?;
             let status = res.status();
-            upstream::debug_unread(res, reqwest::Method::GET, Kind::Login, 256 * 1024, started);
             if !status.is_success() && !status.is_redirection() {
-                return Err(service_error(()));
+                return Err(service_error().with_log(upstream::failure(res).await));
             }
+            upstream::debug_unread(res, reqwest::Method::GET, started);
         }
-        let profile = Url::parse(PROFILE).map_err(service_error)?;
+        let profile = Url::parse(PROFILE).map_err(|err| service_error().caused_by(&err))?;
         let cookie = self
             .jar
             .cookies(&profile)
             .and_then(|v| v.to_str().ok().map(str::to_owned))
-            .ok_or_else(|| ApiError::upstream("汽水未返回登录信息，请重新扫码"))?;
+            .ok_or_else(|| reply.attach(ApiError::upstream("汽水未返回登录信息，请重新扫码")))?;
         let account = Account {
             device: self.device.clone(),
             cookie,
         };
-        account.apply(&mut Qishui::default())?;
+        account
+            .apply(&mut Qishui::default())
+            .map_err(|err| reply.attach(err))?;
         Ok(Progress::Confirmed(account))
     }
 }

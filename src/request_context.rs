@@ -9,7 +9,10 @@ use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
     trace::{IdGenerator, RandomIdGenerator},
 };
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -25,6 +28,7 @@ pub struct RequestContext {
     request_id: String,
     context: Context,
     span: tracing::Span,
+    pub(crate) fields: Arc<OnceLock<crate::logging::RequestFields>>,
 }
 
 impl RequestContext {
@@ -70,7 +74,12 @@ impl RequestContext {
             request_id,
             context,
             span,
+            fields: Arc::default(),
         }
+    }
+
+    pub(crate) fn background() -> Self {
+        Self::from_headers(&HeaderMap::new())
     }
 
     pub fn capture() -> Option<Self> {

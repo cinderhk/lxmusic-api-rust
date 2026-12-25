@@ -5,7 +5,7 @@ use crate::{
     config::Config,
     database::{Database, storage_error},
     error::{ApiError, Result},
-    logging::{CheckDetails, sdk},
+    logging::{CheckDetails, UpstreamLog, sdk},
     model::Source,
 };
 use axum::http::StatusCode;
@@ -43,7 +43,7 @@ pub fn supports_check(source: Source, mode: Mode) -> bool {
 
 fn qr_image(url: &str) -> Result<String> {
     let svg = qrcode::QrCode::new(url)
-        .map_err(service_error)?
+        .map_err(|err| service_error().caused_by(&err))?
         .render::<qrcode::render::svg::Color>()
         .min_dimensions(300, 300)
         .build();
@@ -52,17 +52,19 @@ fn qr_image(url: &str) -> Result<String> {
         STANDARD.encode(svg)
     ))
 }
-fn service_error<T>(_: T) -> ApiError {
+fn service_error() -> ApiError {
     ApiError::upstream("平台未能完成登录请求，请稍后重试")
 }
 // SDK errors can contain upstream headers or bodies. Only return a category.
 fn music_error(error: MusicClientError) -> ApiError {
+    let detail = sdk::music_detail(&error);
     let message = match error {
         MusicClientError::NetworkError(ref e) if e.is_timeout() => {
             return ApiError::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "平台登录连接超时，请检查服务器能否直连音乐平台",
-            );
+            )
+            .with_log(detail);
         }
         MusicClientError::NetworkError(ref e) if e.is_connect() => {
             "无法连接音乐平台，请检查服务器的网络和证书"
@@ -79,14 +81,17 @@ fn music_error(error: MusicClientError) -> ApiError {
         }
         _ => "平台登录请求失败，请稍后重试",
     };
-    ApiError::upstream(message)
+    ApiError::upstream(message).with_log(detail)
+}
+fn kugou_error(err: KugouError) -> ApiError {
+    service_error().with_log(sdk::kugou_detail(&err))
 }
 fn kugou() -> Result<KugouClient> {
     KugouClient::builder()
         .service_url(Service::Login, "https://login.user.kugou.com")
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(service_error)
+        .map_err(kugou_error)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,21 +181,21 @@ impl Login {
             Self::Kg(session) => {
                 let mut next = session.clone();
                 let reply = kugou()?.auth().refresh_token(&mut next).await;
-                sdk::kugou("refresh", &reply, |_| None);
-                reply.map_err(|err| {
-                    let mut error = failed();
+                sdk::kugou("refresh", &reply);
+                let reply = reply.map_err(|err| {
+                    let mut error = failed().with_log(sdk::kugou_detail(&err));
                     error.account_issue = Some(kg_error(err));
                     error
                 })?;
                 if !next.is_authenticated() || next.user_id != session.user_id {
-                    return Err(failed());
+                    return Err(failed().with_log(sdk::kugou_envelope(&reply)));
                 }
                 return Ok(Self::Kg(next));
             }
         };
         sdk::music(self.source(), "refresh", &login);
         login.map(Self::Music).map_err(|err| {
-            let mut error = failed();
+            let mut error = failed().with_log(sdk::music_detail(&err));
             error.account_issue = match err {
                 MusicClientError::MissingRefreshToken => Some(Outcome::Expired),
                 MusicClientError::NetworkError(err) => match err.status().map(|s| s.as_u16()) {
@@ -225,9 +230,12 @@ pub(crate) async fn check_kg(selected: &Selection, details: &mut CheckDetails) -
         Some(Login::Kg(s)) => *s.clone(),
         _ => {
             let config = &selected.config.kg;
-            let Ok(device) = DeviceIdentity::builder().mid(&config.mid).build() else {
-                details.reason = Some("invalid_device");
-                return Outcome::Unknown;
+            let device = match DeviceIdentity::builder().mid(&config.mid).build() {
+                Ok(device) => device,
+                Err(error) => {
+                    details.upstream = UpstreamLog::capture(&error);
+                    return Outcome::Unknown;
+                }
             };
             let mut s = Session::new(device);
             s.token = Some(config.token.clone());
@@ -235,40 +243,32 @@ pub(crate) async fn check_kg(selected: &Selection, details: &mut CheckDetails) -
             s
         }
     };
-    let Ok(client) = kugou() else {
-        details.reason = Some("client_init_failed");
-        return Outcome::TemporaryFailure;
+    let client = match kugou() {
+        Ok(client) => client,
+        Err(error) => {
+            details.upstream = error.detail();
+            return Outcome::TemporaryFailure;
+        }
     };
     let expected = session.user_id;
     let reply = client.users().detail(&mut session).await;
-    sdk::kugou("check", &reply, |_| None);
+    sdk::kugou("check", &reply);
     match reply {
         Ok(reply) => match reply.data.userid {
             Some(uid) if uid != 0 && Some(uid) == expected => Outcome::Valid,
             None if reply.data.nickname.is_some() && expected.is_some() => Outcome::Valid,
-            uid => {
-                details.reason = Some(if uid.is_some() {
-                    "account_id_mismatch"
-                } else {
-                    "missing_account_id"
-                });
+            _ => {
+                details.upstream = sdk::kugou_envelope(&reply);
+                details.user_id_matches = reply
+                    .data
+                    .userid
+                    .zip(expected)
+                    .map(|(actual, expected)| actual == expected);
                 Outcome::Unknown
             }
         },
         Err(err) => {
-            details.reason = Some(match &err {
-                KugouError::Business { code, .. } => {
-                    details.code = Some(*code);
-                    "business_error"
-                }
-                KugouError::Http { status, .. } => {
-                    details.upstream_status = Some(*status);
-                    "http_error"
-                }
-                KugouError::SecurityChallenge(_) => "verification_required",
-                KugouError::AuthenticationRequired => "login_expired",
-                _ => "upstream_failure",
-            });
+            details.upstream = sdk::kugou_detail(&err);
             kg_error(err)
         }
     }
@@ -285,7 +285,7 @@ pub fn restore(db: &Database, accounts: &Accounts) -> Result<()> {
             continue;
         }
         if login.source() != source {
-            return Err(storage_error(()));
+            return Err(crate::database::storage_unavailable());
         }
         login.apply(&mut (*s.config).clone())?;
         accounts.bind(source, Some(login), LoginChange::Restored(saved));
@@ -412,22 +412,22 @@ impl Logins {
                     DeviceIdentity::builder()
                         .device_id(uuid::Uuid::now_v7().to_string())
                         .build()
-                        .map_err(service_error)
+                        .map_err(kugou_error)
                 })
                 .await?
             };
             let client = kugou()?;
             let mut session = Box::new(Session::new(device));
             let result = client.auth().qr_key(&mut session).await;
-            sdk::kugou("qr_key", &result, Some);
-            let result = result.map_err(service_error)?;
+            sdk::kugou("qr_key", &result);
+            let result = result.map_err(kugou_error)?;
             let key = ["qrcode", "key", "qrcode_key", "qr"]
                 .into_iter()
                 .find_map(|key| result.data[key].as_str())
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| service_error(()))?
+                .ok_or_else(|| service_error().with_log(sdk::kugou_envelope(&result)))?
                 .to_owned();
-            let url = client.auth().qr_login_url(&key).map_err(service_error)?;
+            let url = client.auth().qr_login_url(&key).map_err(kugou_error)?;
             (Flow::Kg { session, key }, qr_image(&url)?)
         } else {
             let platform = match s.source {
@@ -486,8 +486,7 @@ impl Logins {
         op: &str,
     ) -> Result<(Value, Option<Login>)> {
         let key = s.source;
-        let expired = |reason: &'static str| {
-            tracing::debug!(platform = key.as_str(), reason, "Login challenge ended");
+        let expired = || {
             (
                 json!({"status": if s.source == Source::Mg { "login_expired" } else { "qr_expired" }}),
                 None,
@@ -496,34 +495,31 @@ impl Logins {
         let mut job = {
             let mut queue = self.tickets.lock().unwrap();
             if queue.get(&key).is_none_or(|t| t.id != id) {
-                let reason = if queue.contains_key(&key) {
-                    "replaced"
-                } else {
-                    "not_found"
-                };
+                let ticket_present = queue.contains_key(&key);
                 drop(queue);
+                tracing::debug!(
+                    platform = key.as_str(),
+                    ticket_present,
+                    "Login challenge unavailable"
+                );
                 if key == Source::Tx && op != "cancel" {
-                    tracing::debug!(
-                        platform = key.as_str(),
-                        reason,
-                        "Login challenge unavailable"
-                    );
                     return Ok((json!({"status":"login_ended"}), None));
                 }
-                return Ok(expired(reason));
+                return Ok(expired());
             }
             queue.remove(&key).unwrap()
         };
         let changed = !job.gate.ptr_eq(&std::sync::Arc::downgrade(&s.gate));
-        if changed || Instant::now() >= job.deadline || op == "cancel" {
-            let reason = if changed {
-                "account_changed"
-            } else if op == "cancel" {
-                "canceled"
-            } else {
-                "expired"
-            };
-            return Ok(expired(reason));
+        let deadline_reached = Instant::now() >= job.deadline;
+        if changed || deadline_reached || op == "cancel" {
+            tracing::debug!(
+                platform = key.as_str(),
+                account_changed = changed,
+                deadline_reached,
+                canceled = op == "cancel",
+                "Login challenge ended"
+            );
+            return Ok(expired());
         }
         if op == "confirm" {
             return match job.flow {
@@ -560,7 +556,7 @@ impl Logins {
                             job.next = Instant::now() + Duration::from_secs(5);
                             "slow_down"
                         }
-                        qishui::Progress::Expired => return Ok(expired("provider_expired")),
+                        qishui::Progress::Expired => return Ok(expired()),
                         qishui::Progress::Confirmed(account) => {
                             job.flow = Flow::Confirmed(Login::Qishui(account));
                             "confirmed"
@@ -573,7 +569,7 @@ impl Logins {
                     match result {
                         Ok(LoginStatus::WaitingScan) => "waiting",
                         Ok(LoginStatus::WaitingConfirm) => "scanned",
-                        Ok(LoginStatus::QrCodeExpired) => return Ok(expired("provider_expired")),
+                        Ok(LoginStatus::QrCodeExpired) => return Ok(expired()),
                         Err(MusicClientError::TencentLoginCanceled) => {
                             return Ok((json!({"status":"login_canceled"}), None));
                         }
@@ -586,14 +582,14 @@ impl Logins {
                 }
                 Flow::Kg { session, key } => {
                     let reply = kugou()?.auth().check_qr(session, key).await;
-                    sdk::kugou("qr_status", &reply, Some);
-                    let reply = reply.map_err(service_error)?;
+                    sdk::kugou("qr_status", &reply);
+                    let reply = reply.map_err(kugou_error)?;
                     if session.is_authenticated() {
                         job.flow = Flow::Confirmed(Login::Kg(session.clone()));
                         "confirmed"
                     } else {
                         match reply.data["status"].as_i64() {
-                            Some(0) => return Ok(expired("provider_expired")),
+                            Some(0) => return Ok(expired()),
                             Some(2) => "scanned",
                             _ => "waiting",
                         }
@@ -603,7 +599,12 @@ impl Logins {
             }
         };
         if Instant::now() >= job.deadline {
-            return Ok(expired("expired_during_poll"));
+            tracing::debug!(
+                platform = key.as_str(),
+                deadline_reached = true,
+                "Login challenge ended"
+            );
+            return Ok(expired());
         }
         if status == "confirmed" {
             job.deadline = job.deadline.min(Instant::now() + Duration::from_secs(60));

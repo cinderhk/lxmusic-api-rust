@@ -178,6 +178,7 @@ async function save() {
                   :name="item.key"
                 >
                   <option value="error">ERROR</option>
+                  <option value="warn">WARN</option>
                   <option value="info">INFO</option>
                   <option value="debug">DEBUG</option>
                 </select>

@@ -124,7 +124,7 @@ pub(super) async fn authenticate(
     let (parts, body) = req.into_parts();
     let bytes = to_bytes(body, 64 * 1024)
         .await
-        .map_err(|_| ApiError::bad("无法读取管理请求或请求过大"))?;
+        .map_err(|err| ApiError::bad("无法读取管理请求或请求过大").caused_by(&err))?;
     let mut req = Request::from_parts(parts, Body::empty());
     let proof = crate::signature::verify(&req, &bytes, std::slice::from_ref(&settings.admin_key));
     *req.body_mut() = Body::from(bytes);

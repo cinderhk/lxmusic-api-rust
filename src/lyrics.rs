@@ -13,7 +13,7 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
     flate2::read::ZlibDecoder::new(data)
         .take(2 * 1024 * 1024 + 1)
         .read_to_end(&mut output)
-        .map_err(|_| ApiError::upstream("歌词解压失败"))?;
+        .map_err(|err| ApiError::upstream("歌词解压失败").caused_by(&err))?;
     if output.len() > 2 * 1024 * 1024 {
         return Err(ApiError::upstream("歌词解压超过大小限制"));
     }
@@ -104,10 +104,12 @@ pub fn qrc_decode(text: &str) -> Result<String> {
     if text.is_empty() {
         return Ok(String::new());
     }
-    let mut data = hex::decode(text).map_err(|_| ApiError::upstream("QQ 歌词编码无效"))?;
+    let mut data =
+        hex::decode(text).map_err(|err| ApiError::upstream("QQ 歌词编码无效").caused_by(&err))?;
     // 部分短歌词直接返回 zlib；其余使用 Triple DES ECB 后解压。
     if let Ok(result) = inflate(&data) {
-        return String::from_utf8(result).map_err(|_| ApiError::upstream("QQ 歌词编码无效"));
+        return String::from_utf8(result)
+            .map_err(|err| ApiError::upstream("QQ 歌词编码无效").caused_by(&err));
     }
     if data.len() % 8 != 0 {
         return Err(ApiError::upstream("QQ 歌词加密块不完整"));
@@ -116,5 +118,6 @@ pub fn qrc_decode(text: &str) -> Result<String> {
     QrcDes::new(b"!@#)(NHL", DESMode::Decrypt).transform_bytes(&mut data)?;
     QrcDes::new(b"123ZXC!@", DESMode::Encrypt).transform_bytes(&mut data)?;
     QrcDes::new(b"!@#)(*$%", DESMode::Decrypt).transform_bytes(&mut data)?;
-    String::from_utf8(inflate(&data)?).map_err(|_| ApiError::upstream("QQ 歌词编码无效"))
+    String::from_utf8(inflate(&data)?)
+        .map_err(|err| ApiError::upstream("QQ 歌词编码无效").caused_by(&err))
 }

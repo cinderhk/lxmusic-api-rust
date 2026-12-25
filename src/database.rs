@@ -2,6 +2,7 @@
 use crate::{
     config::Config,
     error::{ApiError, Result},
+    logging::UpstreamLog,
     model::Source,
     providers::epoch,
 };
@@ -16,11 +17,22 @@ use std::{
 const FILE: &str = "data.db";
 type StartupResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub(crate) fn storage_error<T>(_: T) -> ApiError {
+pub(crate) fn storage_unavailable() -> ApiError {
     ApiError::new(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "无法读写 data.db",
     )
+}
+
+pub(crate) fn storage_error(error: impl std::error::Error) -> ApiError {
+    storage_unavailable().caused_by(&error)
+}
+
+pub(crate) fn sqlite_error(error: rusqlite::Error) -> ApiError {
+    storage_unavailable().with_log(UpstreamLog {
+        sqlite_code: error.sqlite_error().map(|e| e.extended_code),
+        ..UpstreamLog::capture(&error)
+    })
 }
 
 #[derive(Clone)]
@@ -38,7 +50,7 @@ impl Database {
         match options.open(FILE) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("Cannot create data.db: {e}").into()),
+            Err(e) => return Err(e.into()),
         }
         let mut db = Connection::open_with_flags(
             FILE,
@@ -88,7 +100,7 @@ impl Database {
     }
 
     pub fn config(&self) -> StartupResult<Config> {
-        let db = self.0.lock().map_err(|_| "Database unavailable")?;
+        let db = self.0.lock().map_err(|err| err.to_string())?;
         Self::read_config(&db)
     }
 
@@ -108,7 +120,7 @@ impl Database {
             *slot = if slot.is_string() {
                 Value::String(raw)
             } else {
-                serde_json::from_str(&raw).map_err(|_| format!("Invalid data.db setting: {key}"))?
+                serde_json::from_str(&raw)?
             };
         }
         let mut config: Config = serde_json::from_value(values)
@@ -143,13 +155,7 @@ impl Database {
         let db = self.clone();
         tokio::task::spawn_blocking(crate::request_context::RequestContext::wrap(move || {
             let mut conn = db.connection()?;
-            op(&mut conn).map_err(|err| {
-                tracing::debug!(
-                    sqlite_code = err.sqlite_error().map(|e| e.extended_code),
-                    "Database operation failed"
-                );
-                storage_error(err)
-            })
+            op(&mut conn).map_err(sqlite_error)
         }))
         .await
         .map_err(storage_error)?
@@ -163,7 +169,7 @@ impl Database {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(storage_error)
+            .map_err(sqlite_error)
     }
 
     pub(crate) fn save_login(&self, source: Source, credential: Option<&[u8]>) -> Result<()> {
@@ -171,10 +177,10 @@ impl Database {
         if let Some(bytes) = credential {
             db.execute("INSERT INTO logins(source,credential,saved_at) VALUES(?1,?2,?3)
                 ON CONFLICT(source) DO UPDATE SET credential=excluded.credential,saved_at=excluded.saved_at",
-                params![source.as_str(),bytes,epoch()]).map_err(storage_error)?;
+                params![source.as_str(),bytes,epoch()]).map_err(sqlite_error)?;
         } else {
             db.execute("DELETE FROM logins WHERE source=?1", [source.as_str()])
-                .map_err(storage_error)?;
+                .map_err(sqlite_error)?;
         }
         Ok(())
     }
