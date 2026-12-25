@@ -25,7 +25,12 @@ sudo journalctl -u lxmusic-api-rust -o cat -g 'Initial admin key'
 
 ### 在线音源脚本
 
-下载 [lx-rust-source-prod.js](https://www.cinderhk.top/lx-rust-source-prod.js)，在支持自定义音源的客户端中导入即可体验。
+```
+https://www.cinderhk.top/lx-rust-source-prod.js
+```
+
+复制上方脚本地址，在支持洛雪音源的客户端中选择「在线导入」，粘贴地址并确认即可。
+
 ### 接入自建服务
 
 > **请保持 lxserver 与 lxmusic-api-rust 所在服务器的系统时间同步。** 两端时区可以不同。请求时间戳与服务端时间相差超过 60 秒时，签名校验会失败并返回 HTTP 403。建议两端都启用 NTP 自动校时。
