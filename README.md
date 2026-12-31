@@ -56,13 +56,11 @@ https://www.cinderhk.top/lx-rust-source-prod.js
 
 - `GET /health` 检查服务状态，无需签名。
 - `GET /sources` 查询平台和音质，`GET /url` 获取播放链接，`GET /info` 获取歌曲信息，`GET /lyric` 获取歌词。均需 [LX1 签名](web/src/utils/signature.ts)，客户端脚本会自动生成。
-- 取链示例为 `/url?source=kw&songId=94237&quality=128k`。返回的 `/media` 限时链接请原样使用，服务重启后失效。
+- **`/url` 返回播放 URL**。例如，调用 `/url?source=kw&songId=94237&quality=128k` 后，将响应中的 `url` 原样交给播放器即可。
 
 ## 构建与更新
 
 构建需要 Rust 1.88+、C/C++ 工具链、CMake、Make、UPX、Node.js 和 npm。在项目根目录运行 `make`，生成已嵌入后台的 `bin/lxmusic-api-rust-<架构>`。已配置交叉编译工具链时，可用 `make TARGET=aarch64-unknown-linux-gnu` 生成 `bin/lxmusic-api-rust-aarch64`。
-
-从无架构后缀的旧版升级时，在原 `data.db` 所在目录用 `sudo` 运行一次新文件，程序会更新 systemd 的启动路径。服务名仍为 `lxmusic-api-rust`。
 
 修改前端或后端后，重新构建并替换部署目录中的二进制文件，保留 `data.db`，然后重启服务。
 
